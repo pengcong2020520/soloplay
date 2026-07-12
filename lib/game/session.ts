@@ -8,6 +8,8 @@ import type {
   Script,
   Character,
   SessionCharacter,
+  ClueRelease,
+  ClueCard,
 } from "@prisma/client";
 
 export interface LoadedSession {
@@ -18,6 +20,11 @@ export interface LoadedSession {
   playerMode: PlayerMode;
   currentPhase: number;
   state: GameStateSnapshot;
+  clueReleases?: (ClueRelease & { clueCard: ClueCard })[];
+}
+
+interface LoadSessionOptions {
+  includeReleasedClueCards?: boolean;
 }
 
 /**
@@ -27,7 +34,8 @@ export interface LoadedSession {
  */
 export async function loadSession(
   sessionId: string,
-  expectedUserId?: string
+  expectedUserId?: string,
+  options: LoadSessionOptions = {}
 ): Promise<LoadedSession | null> {
   const session = await prisma.gameSession.findUnique({
     where: { id: sessionId },
@@ -35,23 +43,22 @@ export async function loadSession(
   if (!session) return null;
   if (expectedUserId && session.userId !== expectedUserId) return null;
 
-  const script = await prisma.script.findUnique({ where: { id: session.scriptId } });
+  // Supabase 上每次数据库往返都有可观延迟；会话归属确认后，这三组读取互不依赖，
+  // 必须并发发起，避免所有状态/消息/指令路由串行支付多轮网络延迟。
+  const [script, sessionCharacters, releasedClues] = await Promise.all([
+    prisma.script.findUnique({ where: { id: session.scriptId } }),
+    prisma.sessionCharacter.findMany({
+      where: { sessionId },
+      include: { character: true },
+    }),
+    loadReleasedClues(sessionId, Boolean(options.includeReleasedClueCards)),
+  ]);
   if (!script) return null;
-
-  const sessionCharacters = await prisma.sessionCharacter.findMany({
-    where: { sessionId },
-    include: { character: true },
-  });
 
   const generatedPhases = parseJson<GeneratedPhase[]>(script.phaseConfig, []);
   const phases = resolvePhaseConfig(script.scriptType as ScriptType, generatedPhases);
 
-  const releasedClueIds = (
-    await prisma.clueRelease.findMany({
-      where: { sessionId },
-      select: { clueCardId: true },
-    })
-  ).map((r) => r.clueCardId);
+  const releasedClueIds = releasedClues.ids;
 
   const state: GameStateSnapshot = {
     playerMode: session.playerMode as PlayerMode,
@@ -71,7 +78,27 @@ export async function loadSession(
     playerMode: session.playerMode as PlayerMode,
     currentPhase: session.currentPhase,
     state,
+    clueReleases: releasedClues.cards,
   };
+}
+
+async function loadReleasedClues(sessionId: string, includeCards: boolean): Promise<{
+  ids: string[];
+  cards?: (ClueRelease & { clueCard: ClueCard })[];
+}> {
+  if (includeCards) {
+    const cards = await prisma.clueRelease.findMany({
+      where: { sessionId },
+      orderBy: { releasedAt: "asc" },
+      include: { clueCard: true },
+    });
+    return { ids: cards.map((release) => release.clueCardId), cards };
+  }
+  const rows = await prisma.clueRelease.findMany({
+    where: { sessionId },
+    select: { clueCardId: true },
+  });
+  return { ids: rows.map((release) => release.clueCardId) };
 }
 
 export function getCurrentPhase(loaded: LoadedSession): PhaseConfig {
