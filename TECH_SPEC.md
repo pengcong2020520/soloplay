@@ -416,7 +416,7 @@ scripts/e2e-smoke.mjs
 
 对抗审查必须覆盖：客户端取消但服务端继续、两条玩家消息快速连续提交、阶段切换时旧 SSE 返回、TTS 中断与 `onended` 竞态、AbortError 被误显示为错误、玩家消息与自动讨论同时写库的顺序、Step 超时后 operation 未释放。
 
-实施校准：`postSse` 已支持独立 `AbortSignal`；`sseResponse` 在客户端取消后停止向关闭 controller 写入，但允许服务端当前角色安全收口并执行玩家消息 yield 检查。`tts-playback` 已持有 `currentItem/currentEndWaiter/playbackGeneration`，所有中断路径都会且只会结算一次 callback 与 Promise。`GameClient` 已拆分前台 `busy`、`playerSending` 和 `backgroundDiscussion` 状态，玩家消息不再把后台讨论或语音当作提交前置条件。完整 hook 级物理拆分仍可继续进行，但玩家优先级与中断边界已经从单一 `busy` 中解耦并有回归门禁。
+实施校准：`postSse` 已支持独立 `AbortSignal`；`sseResponse` 在客户端取消后停止向关闭 controller 写入，但允许服务端当前角色安全收口并执行玩家消息 yield 检查。`tts-playback` 已持有 `currentItem/currentEndWaiter/playbackGeneration`，所有中断路径都会且只会结算一次 callback 与 Promise。`GameClient` 已拆分前台 `busy`、`playerSending` 和 `backgroundDiscussion` 状态，玩家消息不再把后台讨论或语音当作提交前置条件。`next-phase` 只同步提交阶段状态、DM 开场和确定性阶段事件；可能调用模型的角色摘要、阶段判断与角色密谈通过 `PHASE_AMBIENCE` 进入同一个可抢占后台通道，且优先于自动讨论，避免阶段标题已更新而输入仍被尾部 AI 工作锁住。完整 hook 级物理拆分仍可继续进行，但玩家优先级与中断边界已经从单一 `busy` 中解耦并有回归门禁。
 
 ### 1.0.1 当前不引入 Redis 的原则
 

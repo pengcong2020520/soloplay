@@ -171,6 +171,7 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
   const [scriptDrawerOpen, setScriptDrawerOpen] = useState(false);
   const [scriptReaderSection, setScriptReaderSection] = useState<ScriptReaderSection>("overview");
   const [pendingAutoAdvance, setPendingAutoAdvance] = useState(false);
+  const [pendingPhaseAmbience, setPendingPhaseAmbience] = useState(false);
   // 阶段超时：到点后展示的剩余宽限秒数（null = 未到点 / 不计时）
   const [graceLeft, setGraceLeft] = useState<number | null>(null);
   // 玩家本阶段选择"再停留一会儿"，则本阶段不再自动推进
@@ -402,6 +403,18 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
   }, [pendingAutoAdvance, busy, backgroundDiscussion]);
 
   useEffect(() => {
+    if (
+      !pendingPhaseAmbience ||
+      busy ||
+      playerSending ||
+      backgroundDiscussion !== "IDLE"
+    ) return;
+    setPendingPhaseAmbience(false);
+    void runBackgroundCommand("PHASE_AMBIENCE");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingPhaseAmbience, busy, playerSending, backgroundDiscussion]);
+
+  useEffect(() => {
     if (autoDiscussionTimerRef.current !== null) {
       window.clearTimeout(autoDiscussionTimerRef.current);
       autoDiscussionTimerRef.current = null;
@@ -410,6 +423,7 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
     if (
       !state ||
       !autoDiscussionEnabled ||
+      pendingPhaseAmbience ||
       busy ||
       backgroundDiscussion !== "IDLE" ||
       speechActive ||
@@ -457,6 +471,7 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
     state?.status,
     state?.characters,
     autoDiscussionEnabled,
+    pendingPhaseAmbience,
     busy,
     backgroundDiscussion,
     speechActive,
@@ -636,7 +651,10 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
       case "PHASE_CHANGED":
         void refreshState();
         if (e.dmAnnouncement === "__SKIP__" || e.dmAnnouncement === "__AUTO_NEXT__") {
+          setPendingPhaseAmbience(false);
           setPendingAutoAdvance(true);
+        } else {
+          setPendingPhaseAmbience(true);
         }
         break;
       case "ERROR":
@@ -959,15 +977,23 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
   }
 
   async function runBackgroundDiscussion(auto: boolean) {
+    await runBackgroundCommand("GROUP_DISCUSS", { auto });
+  }
+
+  async function runBackgroundCommand(command: string, params?: Record<string, unknown>) {
     if (busy || playerSending || backgroundDiscussion !== "IDLE") return;
     const controller = new AbortController();
     backgroundDiscussionControllerRef.current = controller;
     setBackgroundDiscussion("RUNNING");
-    setRuntimeStatus("dm", "LISTENING", "角色正在自由讨论；你可以随时抢话");
+    setRuntimeStatus(
+      "dm",
+      "LISTENING",
+      command === "GROUP_DISCUSS" ? "角色正在自由讨论；你可以随时抢话" : "DM 正在后台编排场景；你可以随时发言"
+    );
     try {
       await postSse(
         `/api/game/${sessionId}/player-command`,
-        { command: "GROUP_DISCUSS", params: { auto } },
+        { command, params },
         handleEvent,
         { signal: controller.signal }
       );
@@ -976,7 +1002,7 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
       if (!isControlledAbortError(error)) {
         setMessages((prev) => [
           ...prev,
-          buildClientSystemMessage(`自动讨论暂时中断：${(error as Error).message}`, state?.currentPhase ?? 0),
+          buildClientSystemMessage(`后台场景暂时中断：${(error as Error).message}`, state?.currentPhase ?? 0),
         ]);
       }
     } finally {

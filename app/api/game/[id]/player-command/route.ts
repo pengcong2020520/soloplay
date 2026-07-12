@@ -19,6 +19,8 @@ import {
   PlayerMode,
 } from "@/lib/constants";
 import { isSequentialCharacterPhase } from "@/lib/game/phase-flow";
+import { runPhaseJudgment, triggerCharToCharGossip } from "@/lib/game/mechanics";
+import { refreshPhaseSummaries } from "@/lib/agents/summarizer";
 import { assessPhaseProgress, emitPhaseAssessment, maybeAutoAdvancePhase } from "@/lib/game/phase-director";
 import { buildDmClueReleaseMetadata, clueCardToDto } from "@/lib/game/clue-director";
 import type { ConsensusState } from "@/types/game";
@@ -196,6 +198,14 @@ export async function POST(req: NextRequest, props: { params: Promise<{ id: stri
         await maybeAutoAdvancePhase(loaded, send, {
           source: cmdParams.auto ? "AUTO_DISCUSSION" : "MANUAL_DISCUSSION",
         });
+        break;
+      }
+      case PlayerCommand.PHASE_AMBIENCE: {
+        // 非关键的 AI 阶段副作用走可抢占后台通道；玩家发言时客户端会立即中断等待。
+        if (isSequentialCharacterPhase(phase)) break;
+        await refreshPhaseSummaries(loaded);
+        await runPhaseJudgment(loaded, send);
+        await triggerCharToCharGossip(loaded, send);
         break;
       }
       case PlayerCommand.REQUEST_CONSENSUS: {

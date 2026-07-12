@@ -13,11 +13,7 @@ import {
   isSequentialCharacterPhase,
 } from "@/lib/game/phase-flow";
 import { refreshPhaseSummaries } from "@/lib/agents/summarizer";
-import {
-  triggerPhaseMechanics,
-  triggerCharToCharGossip,
-  runPhaseJudgment,
-} from "@/lib/game/mechanics";
+import { triggerPhaseMechanics } from "@/lib/game/mechanics";
 import {
   ChannelType,
   SenderType,
@@ -155,13 +151,12 @@ export async function POST(_req: NextRequest, props: { params: Promise<{ id: str
       return;
     }
 
-    // 1.5 阶段边界压缩：为每个 AI 角色刷新滚动摘要（信息隔离 + 失败静默，见 summarizer.ts）。
-    //     压缩的是刚结束阶段累积的对话，供新阶段发言时保持前后一致并降低 token 成本。
-    await refreshPhaseSummaries(reloaded);
-    // 摘要写入了 agentContext，重新加载以让后续所有发言读到最新摘要
-    const updated = (await loadSession(params.id)) ?? reloaded;
-    const newPhase = updated.phases[nextPhaseIdx];
+    const newPhase = reloaded.phases[nextPhaseIdx];
     const needsSequential = isSequentialCharacterPhase(newPhase);
+    // 自由阶段的摘要放入后台；严格顺序发言阶段则在角色依次开口前刷新，
+    // 因为该阶段本身不允许玩家插话，且后续角色需要这份边界记忆。
+    if (needsSequential) await refreshPhaseSummaries(reloaded);
+    const updated = needsSequential ? ((await loadSession(params.id)) ?? reloaded) : reloaded;
 
     // 2. DM 阶段宣告（流式）
     const sequentialPlayerSc = getPlayerCharacter(updated);
@@ -261,11 +256,11 @@ export async function POST(_req: NextRequest, props: { params: Promise<{ id: str
       }
     }
 
-    // 4.5 特殊机制：按剧本类型触发随机/恐怖/情感事件 + 阶段判定 + 角色间密谈
+    // 4.5 只在阶段事务中触发必须即时落地、无需模型生成的阶段事件。
+    // 阶段判定与角色密谈由客户端在前台完成后以可抢占后台请求触发，
+    // 避免玩家已经看见新阶段却仍被 AI 副作用锁住输入。
     if (!needsSequential) {
       await triggerPhaseMechanics(updated, send);
-      await runPhaseJudgment(updated, send);
-      await triggerCharToCharGossip(updated, send);
     }
 
     // 自动讨论由客户端在前台阶段事务完成后以可抢占后台请求触发。
