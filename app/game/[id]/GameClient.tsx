@@ -167,6 +167,11 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
   const [graceLeft, setGraceLeft] = useState<number | null>(null);
   // 玩家本阶段选择"再停留一会儿"，则本阶段不再自动推进
   const [autoAdvancePaused, setAutoAdvancePaused] = useState(false);
+  const [operationProgress, setOperationProgress] = useState<{
+    completed: number;
+    total: number;
+    message: string;
+  } | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const nowRef = useRef<number>(0);
   const autoDiscussionTimerRef = useRef<number | null>(null);
@@ -484,6 +489,12 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
   // 统一的 SSE 事件处理
   const handleEvent = useCallback((e: GameEvent) => {
     switch (e.type) {
+      case "OPERATION_PROGRESS":
+        setOperationProgress({ completed: e.completed, total: e.total, message: e.message });
+        if (e.completed >= e.total) {
+          window.setTimeout(() => setOperationProgress(null), 1800);
+        }
+        break;
       case "AGENT_STATUS_CHANGED":
         setRuntimeStatus(e.agentId, e.status, e.reason);
         break;
@@ -597,6 +608,7 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
         enqueueDisplayMessage(hintMessage, stripMarkdownSyntax(cleanDmText(e.content)));
         break;
       case "PHASE_CHANGED":
+        void refreshState();
         if (e.dmAnnouncement === "__SKIP__" || e.dmAnnouncement === "__AUTO_NEXT__") {
           setPendingAutoAdvance(true);
         }
@@ -618,7 +630,7 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
         ]);
         break;
     }
-  }, [enqueueDisplayMessage, setRuntimeStatus, state, ttsEnabled]);
+  }, [enqueueDisplayMessage, refreshState, setRuntimeStatus, state, ttsEnabled]);
 
   function createPendingPlayerMessage(content: string, source: PendingPlayerMessage["source"]): PendingPlayerMessage {
     return {
@@ -1010,6 +1022,24 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
             <Button size="sm" disabled={busy || isLastPhase || sequentialDisplayPhase} onClick={() => advancePhase()}>
               立即进入下一阶段
             </Button>
+          </div>
+        </div>
+      )}
+
+      {operationProgress && (
+        <div className="border-b border-primary/30 bg-primary/10 px-4 py-2" role="status" aria-live="polite">
+          <div className="mx-auto flex max-w-5xl items-center gap-3 text-sm">
+            <Loader2 className={cn("h-4 w-4 shrink-0 text-primary", operationProgress.completed < operationProgress.total && "animate-spin")} />
+            <div className="min-w-0 flex-1">
+              <div className="truncate font-medium">{operationProgress.message}</div>
+              <div className="mt-1 h-1 overflow-hidden rounded-full bg-primary/15">
+                <div
+                  className="h-full rounded-full bg-primary transition-all duration-500"
+                  style={{ width: `${Math.max(4, Math.round((operationProgress.completed / operationProgress.total) * 100))}%` }}
+                />
+              </div>
+            </div>
+            <span className="shrink-0 text-xs text-muted-foreground">{operationProgress.completed}/{operationProgress.total}</span>
           </div>
         </div>
       )}

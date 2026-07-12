@@ -282,7 +282,6 @@ export async function complete(opts: CompleteOptions, mockFn: () => string): Pro
         await sleep(backoffDelay(attempt));
         continue;
       }
-      if (attempt < MAX_TRANSIENT_RETRIES) continue;
       throw err;
     }
   }
@@ -411,8 +410,8 @@ export async function completeJson<T>(
       // JSON 解析失败（SyntaxError）则直接进入下一次循环重试
     }
   }
-  console.warn("[llm.completeJson] falling back after failure", lastErr);
-  return mockFn();
+  console.warn("[llm.completeJson] structured generation failed", lastErr);
+  throw new Error("真实模型未能返回有效的结构化结果，请稍后重试。", { cause: lastErr });
 }
 
 function extractJson<T>(text: string): T {

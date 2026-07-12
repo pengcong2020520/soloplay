@@ -30,6 +30,15 @@ model User {
   gameSessions GameSession[]
 }
 
+model RateLimitBucket {
+  id        String   @id
+  count     Int      @default(0)
+  resetAt   DateTime
+  updatedAt DateTime @updatedAt
+
+  @@index([resetAt])
+}
+
 model UserPreferences {
   id                   String   @id @default(cuid())
   userId               String   @unique

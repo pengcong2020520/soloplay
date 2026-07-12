@@ -82,8 +82,8 @@ try {
   const isMock = (await page.locator("text=Mock 模式").count()) > 0;
   log(`  ${isMock ? "⚠️ 当前为 Mock 模式" : "✓ 真实 LLM 模式（无 Mock 标）"}`);
 
-  // 用 role 精确定位推进按钮（避免匹配到 DM 话术里的同名文字）
-  const nextPhaseButton = () => page.getByRole("button", { name: "进入下一阶段" });
+  // 阅本阶段使用「游戏开始」，后续阶段只保留主持台的「应急推进」。
+  const nextPhaseButton = () => page.getByRole("button", { name: /^(游戏开始|应急推进)$/ }).first();
   const closeFloatingNotice = async () => {
     const continueBtn = page.getByRole("button", { name: "继续游戏" });
     if ((await continueBtn.count()) > 0 && (await continueBtn.first().isVisible().catch(() => false))) {
@@ -92,7 +92,7 @@ try {
     }
   };
 
-  // 等待「进入下一阶段」按钮可点（busy 时它 disabled）。返回是否可点。
+  // 等待当前推进按钮可点（busy 时 disabled）。返回是否可点。
   async function waitNextEnabled(timeoutMs = 120000) {
     const btn = nextPhaseButton();
     const start = Date.now();
@@ -144,8 +144,25 @@ try {
     return true;
   }
 
+  // ── 4.5 对抗式权限检查 ──
+  step("4.5", "对抗式检查：提前复盘/投票/伪造私聊/跨游客访问");
+  const sessionId = page.url().split("/game/")[1]?.split(/[?#]/)[0];
+  if (!sessionId) fail("无法从游戏 URL 取得 sessionId");
+  const replayEarly = await ctx.request.get(`${BASE}/api/game/${sessionId}/replay`);
+  if (replayEarly.status() !== 409) fail(`提前复盘应返回 409，实际 ${replayEarly.status()}`);
+  const voteEarly = await ctx.request.post(`${BASE}/api/game/${sessionId}/vote`, { data: { targetId: "forged" } });
+  if (voteEarly.status() !== 409) fail(`提前投票应返回 409，实际 ${voteEarly.status()}`);
+  const forgedPrivate = await ctx.request.get(`${BASE}/api/game/${sessionId}/messages?channelKey=forged-private-channel`);
+  if (forgedPrivate.status() !== 403) fail(`伪造私聊应返回 403，实际 ${forgedPrivate.status()}`);
+  const stranger = await browser.newContext();
+  await stranger.request.get(BASE);
+  const crossGuest = await stranger.request.get(`${BASE}/api/game/${sessionId}/state`);
+  await stranger.close();
+  if (crossGuest.status() !== 404) fail(`另一游客访问会话应返回 404，实际 ${crossGuest.status()}`);
+  log("  ✓ 四条破坏游戏信任的攻击路径均被服务端拒绝");
+
   // ── 5. 推进到自我介绍阶段，等待真实 AI 角色发言，并由玩家最后介绍后自动进入下一阶段 ──
-  step(5, "点「进入下一阶段」，等待 AI 角色自我介绍 → 玩家最后介绍 → DM 自动推进");
+  step(5, "点「游戏开始」，等待 AI 角色自我介绍 → 玩家最后介绍 → DM 自动推进");
   await closeFloatingNotice();
   await nextPhaseButton().click();
   await page.waitForSelector("text=/林晚|沈明远|陈默|周管家|顾屿|林桑|赵全勤/", { timeout: 120000 });
@@ -254,7 +271,7 @@ try {
   }
   log("════════════════════════════════");
 } catch (err) {
-  errors.length && log("\n浏览器错误：\n" + errors.slice(0, 10).map((e) => "  - " + e).join("\n"));
+  if (errors.length) log("\n浏览器错误：\n" + errors.slice(0, 10).map((e) => "  - " + e).join("\n"));
   fail((err && err.message) || String(err));
 } finally {
   await browser.close();

@@ -1,8 +1,8 @@
 # AI 单人剧本杀游戏 — 技术规格文档 (Tech Spec)
 
-**版本**: v1.7
-**日期**: 2026-06-11
-**配套文档**: PRD v1.7
+**版本**: v1.8.1
+**日期**: 2026-07-12
+**配套文档**: PRD v1.8.1
 
 ### 版本记录
 
@@ -20,6 +20,9 @@
 | v1.6 | 2026-06-10 | 第六轮第二遍文档更新：加入阶段目标模型、举证动作、共识/分歧状态、阶段结论命令、DM 收束判定和对应 UI |
 | v1.6.1 | 2026-06-10 | 开发后校准：记录已落地的 `clue-visuals`、`clue-director`、`clue-action` API、右侧共识板、阶段收敛指令和线索发放回退逻辑 |
 | v1.7 | 2026-06-11 | 第七轮文档更新：Vercel 生产数据库切换到 Supabase Postgres；Auth 改为 Supabase Auth 邮箱密码注册/登录；新增 Postgres schema、Vercel build 数据库准备脚本与业务表 RLS 策略 |
+| v1.7.1 | 2026-07-11 | 第八轮第一遍文档更新：校准 `main@a3be721` 的真实代码、依赖、构建、SQLite 初始化、E2E、鉴权、生命周期与资源边界，明确当前仍属于本地可演示原型 |
+| v1.8 | 2026-07-11 | 第八轮第二遍文档更新：设计服务端能力门禁、独立游客身份、请求预算、原子生命周期、Next.js 16 迁移与可执行验收体系 |
+| v1.8.1 | 2026-07-12 | 开发后校准：落地 proxy 签名游客、authorization 门禁、事务化开局/阶段确定性状态、RateLimitBucket、Next 16/React 19、flat ESLint、unit/API/E2E 负向门禁 |
 
 > 文档维护规范：每次新增功能或调整整体技术架构前，必须先阅读 PRD 与 Tech Spec；先更新文档以校准当前实现，再将新增功能与架构写入文档；经用户确认后再进入实现。
 
@@ -75,6 +78,147 @@
 - 项目仍保留游客 `local-user`，未登录用户可试玩；登录用户的数据通过 `userId` 归属隔离。
 - `public` 业务表启用 RLS，并按 `auth.uid()` 与 `userId`/所属 session/script 建立 select/insert/update/delete 策略，防止通过 Supabase Data API 越权访问。
 - Next.js Route Handlers 仍是游戏状态写入和 Agent 编排的唯一正式入口；Prisma 服务端连接负责复杂事务与剧本杀流程，不直接把核心写操作暴露给浏览器 Data API。
+
+#### 1.0.4 真实运行与安全审计基线（v1.7.1）
+
+本节记录 2026-07-11 对 `main@a3be721` 的可复现实测结果，作为下一轮架构升级的输入：
+
+| 层级 | 当前事实 | 风险 |
+|------|----------|------|
+| Framework | `next@14.2.21` + React 18；`npm audit` 共 4 个漏洞 | 含 critical/high，必须升级 |
+| Quality gate | build 通过；lint 进入交互初始化；E2E 使用旧 CTA 并失败 | 无可自动执行的完整门禁 |
+| Bootstrap | 空环境下 `prisma db push` 不创建 SQLite 文件 | README 快速开始失败 |
+| Identity | 无登录统一解析为固定 `local-user` | 匿名用户数据互见、可被整体认领 |
+| Session signing | `AUTH_SECRET` 缺失时使用公开固定值 | 生产 cookie 可伪造 |
+| Replay | 仅校验 session owner，不校验 `COMPLETED` | 进行中可读取真相、秘密和私聊 |
+| Private messages | 接受任意 `channelKey`，未校验玩家是否为频道参与者 | 可读取角色间密谈 |
+| Vote | 不校验投票阶段与 `IN_PROGRESS` | 可在开局后立刻结束游戏 |
+| Audio/upload | 无统一鉴权、限流与请求体积预算 | API Key 滥用和内存/成本风险 |
+| Start transition | 先更新状态，再创建角色/开场消息 | 失败后留下半初始化会话 |
+| Phase transition | 先推进阶段，再做摘要/广播/发线索 | 部分失败不可重放，UI 与持久化漂移 |
+| LLM fallback | `completeJson` 真实模式失败后返回 mock | 真实/演示数据语义混用 |
+| Validation | Route Handler 直接读取 `req.json()`/`formData()`；Zod 未使用 | 输入边界和错误结构不一致 |
+| Database delivery | 两份 schema + `db push`，迁移目录被忽略 | 线上 schema 演进不可审计、不可回滚 |
+
+当前代码仍有若干可靠性优点：绝大多数游戏路由已收口到 `loadSession(..., userId)` 或 `assertSessionOwner`；开局和阶段推进使用 CAS 减少重复请求；投票有数据库唯一约束；消息默认由 React 文本渲染而非直接注入 HTML。下一轮应保留这些机制，同时补齐状态/能力门禁、操作原子性与请求预算。
+
+#### 1.0.5 v1.8 目标架构
+
+v1.8 继续采用单体 Next.js + Prisma，不引入 Redis 或独立微服务。新增能力收口到少量基础模块，Route Handler 只负责解析请求、调用领域服务和映射响应。
+
+```text
+proxy.ts
+  └─ 确保每个匿名浏览器拥有签名 guest cookie
+
+lib/auth/request-identity.ts
+  ├─ resolveRequestIdentity()
+  ├─ requireAuthenticatedUser()
+  └─ assertStrongProductionSecret()
+
+lib/http/
+  ├─ body.ts             限字节读取 JSON / form-data
+  ├─ errors.ts           稳定错误码与 HTTP 映射
+  ├─ validate.ts         Zod schema 解析
+  └─ rate-limit.ts       SQLite/Postgres 共用的配额桶
+
+lib/game/authorization.ts
+  ├─ requireSessionOwner()
+  ├─ requireSessionStatus()
+  ├─ requirePhaseCapability()
+  └─ requirePlayerPrivateChannel()
+
+lib/game/services/
+  ├─ start-session.ts    原子开局
+  ├─ advance-phase.ts    CAS + 原子持久化 + 可恢复副作用
+  ├─ cast-vote.ts        状态/能力门禁 + 幂等结局
+  └─ get-replay.ts       仅 COMPLETED 解密/公开
+```
+
+身份接口保持最小化：
+
+```typescript
+type RequestIdentity =
+  | { kind: "USER"; userId: string }
+  | { kind: "GUEST"; userId: string; guestId: string };
+
+async function resolveRequestIdentity(): Promise<RequestIdentity>;
+```
+
+- guest cookie 只保存随机 ID、过期时间和 HMAC，不保存业务数据。
+- guest user 继续复用现有 `User`/`userId` 外键，不为匿名模式复制整套表结构。
+- 旧 `local-user` 只用于一次性兼容迁移，不再作为新请求的默认身份。
+- `claim-guest` 的 where 条件必须同时包含当前 guest userId，事务只移动该身份的数据。
+
+游戏能力门禁：
+
+```typescript
+type GameCapability =
+  | "PUBLIC_CHAT"
+  | "PRIVATE_CHAT"
+  | "CLUE_ACTION"
+  | "ADVANCE_PHASE"
+  | "VOTE"
+  | "REPLAY"
+  | "FEEDBACK";
+
+async function requireGameCapability(args: {
+  sessionId: string;
+  identity: RequestIdentity;
+  capability: GameCapability;
+}): Promise<LoadedSession>;
+```
+
+规则只在此处定义一次：`REPLAY` 要求 `COMPLETED`；`VOTE` 要求 `IN_PROGRESS + phase.permissions.voting`；`FEEDBACK` 要求 `COMPLETED`；其余能力映射当前 phase permissions。私聊读取额外调用 `requirePlayerPrivateChannel()`，运行中只接受由 `getPrivateChannelKey("player", characterId)` 生成的 canonical key。
+
+请求预算与错误协议：
+
+```typescript
+interface ApiErrorBody {
+  error: { code: string; message: string; retryAfterSec?: number; details?: unknown };
+}
+
+interface RequestBudget {
+  maxBytes: number;
+  maxTextChars?: number;
+  rateLimit?: { bucket: string; limit: number; windowSec: number };
+}
+```
+
+- JSON 使用 `Content-Length` 预检 + 实际读取字节复检，再交给 Zod；不能只信客户端 header。
+- upload 在 `formData()` 前做总大小预检，并在读取后检查 `File.size`、扩展名、MIME 与提取文本长度。
+- rate-limit 采用数据库窗口桶，key 为 `identity + source fingerprint + bucket`；SQLite 本地与 Postgres 生产使用同一 Prisma 接口，不新增 Redis。
+- 日志只记录 requestId、路由、provider、模型、耗时、token/字节预算和稳定错误码，不记录密码、cookie、API Key、完整剧本或私密对话。
+
+生命周期原子性：
+
+1. `startSession()` 在单个 Prisma transaction 中执行 SETUP CAS、创建 SessionCharacter、创建 DM 开场消息和写入开始时间；任一步失败全部回滚。
+2. `advancePhase()` 在 transaction 中执行阶段 CAS、phaseHistory、确定性线索 release 与必要系统消息；提交后再执行 LLM 摘要/润色。
+3. LLM/TTS 属于可失败副作用，不放在长数据库事务中。失败时保留确定性系统文案与 `metadata.operationKey/status/errorCode`，相同 operationKey 可安全重试，不重复推进或发牌。
+4. `castVote()` 先校验 VOTE 能力，再以唯一约束写玩家票；只有首次写入者触发 AI 票和 `judgeOutcome`，结局落库必须幂等。
+
+框架迁移路径：
+
+- 目标为 Next.js 16 当前稳定版 + React 19；Node.js 声明 `>=20.9`，CI 固定 Active/Maintenance LTS。
+- 将所有 Route Handler/Page 的 `params`、`cookies()` 和相关请求 API 改为异步用法。
+- 删除 `next lint`，新增 ESLint flat config 与 `eslint . --max-warnings=0`。
+- 当前 `next.config.mjs` 的 webpack `IgnorePlugin` 会阻塞默认 Turbopack 构建；v1.8 直接安装并验收 `mammoth`/`pdf-parse`，移除该忽略配置，使文档格式支持和构建行为一致。
+- Prisma 暂留 6.x，先完成框架、安全和生命周期升级；Prisma 7、Tailwind 4 另立版本，避免一次跨越多个数据/样式大版本。
+
+测试分层：
+
+```text
+npm run lint       ESLint，非交互
+npm run typecheck  tsc --noEmit
+npm run test       纯函数 + 权限/状态服务 + 请求 schema
+npm run test:api   replay/vote/private channel/guest claim 回归
+npm run build      生产构建
+npm run e2e        当前 Mock 主流程 + 负向安全场景
+npm run verify     lint + typecheck + test + test:api + build
+```
+
+E2E 不再靠“按钮可能存在就继续”的宽松逻辑。每个关键状态必须有明确断言：阶段 0 的 `游戏开始` 唯一可点、玩家自我介绍后进入阶段 2、非投票阶段 vote 返回稳定错误、完成前 replay 不含 `murderSummary`、完成后复盘可见真相、console/page error 为零。
+
+实施结果：`proxy.ts` 在首个页面/API 前固定签名 guest cookie；`lib/game/authorization.ts` 统一复盘、投票、发言、私聊和举证门禁；开局与“阶段 CAS + 确定性线索/消息”分别在单事务内完成；外部生成仍在事务外并通过 SSE `OPERATION_PROGRESS` 持续反馈。限流桶持久化到 SQLite/Postgres，生产准备脚本在 `db push` 后重放 RLS。Next 16.2/React 19.2 已通过 Turbopack production build。未在本轮完成的 `GameClient` 行为等价拆分和版本化 migration 继续列为 v1.8.x 工程债务，不阻塞本轮安全/体验门禁。
 
 ### 1.0.1 当前不引入 Redis 的原则
 

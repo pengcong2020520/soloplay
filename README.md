@@ -21,7 +21,7 @@ SoloPlay 是一个本地优先的 AI 单人剧本杀应用：DM Agent 主持全�
 
 ## 技术栈
 
-- **Next.js 14**（App Router）+ TypeScript
+- **Next.js 16**（App Router）+ **React 19** + TypeScript
 - **Tailwind CSS** + shadcn 风格组件
 - **Prisma** + **SQLite / Postgres**（本地默认 SQLite；Vercel 使用 Supabase Postgres 持久化）
 - **Step / Anthropic / Mock 多后端**，默认优先 Step Plan `step-3.5-flash-2603`，适配高频 Agent 对话，流式输出 + 结构化 JSON 生成
@@ -37,10 +37,9 @@ SoloPlay 是一个本地优先的 AI 单人剧本杀应用：DM Agent 主持全�
 ## 快速开始
 
 ```bash
-cp .env.example .env    # 可选：填 STEP_API_KEY；不填也能 mock 运行
+cp .env.example .env    # 可选；npm run setup 也会在缺失时自动创建
 npm install            # 安装依赖（postinstall 自动 prisma generate）
-npm run db:push        # 创建 SQLite 数据库（prisma/dev.db）
-npm run db:seed        # 写入本地用户（可选，运行时也会自动创建）
+npm run setup          # 生成本地密钥、创建 SQLite、同步 schema、写入内置剧本
 npm run dev            # 启动，默认 http://localhost:3000
 ```
 
@@ -73,6 +72,7 @@ npm run dev
 ```bash
 npm run dev              # 本地开发
 npm run build            # 生产构建检查
+npm run verify           # lint + typecheck + unit/API tests + production build
 npm run assets:clues     # 重新生成内置剧本本地线索图
 npm run e2e              # Playwright 主流程冒烟
 node scripts/record-zero-cabin-flow.mjs  # 录制零号舱全链路体验视频
@@ -126,11 +126,13 @@ TTS 现在默认全局自动朗读新消息：DM、NPC 公共发言、私聊回�
 
 ### 登录与多用户（可选）
 
-支持邮箱+密码注册登录（`/auth`），登录后剧本与游戏会话按账号隔离，互不可见；**不登录仍可游客身份直接游玩**（数据挂在内置 `local-user` 下，与旧版行为一致）。会话用 HMAC 签名的 HttpOnly cookie 承载，无新增依赖（Node 内置 `crypto` scrypt 哈希）。生产环境务必设置：
+支持邮箱+密码注册登录（`/auth`），登录后剧本与游戏会话按账号隔离，互不可见；**不登录仍可直接游玩**，但每个浏览器拥有独立的签名游客身份，不再共享 `local-user`。会话使用 HMAC 签名的 HttpOnly cookie；生产环境缺少或使用弱 `AUTH_SECRET` 时应用会拒绝启动：
 
 ```bash
 AUTH_SECRET=<随机长字符串>
 ```
+
+Vercel 的 Production 与 Preview 都会执行生产构建，因此两个环境都必须配置至少 32 字符的 `AUTH_SECRET`；建议分别使用独立随机值，避免 Preview 构建因安全门禁失败，也避免跨环境复用会话签名。
 
 ### Vercel / Supabase Postgres 部署
 
@@ -159,7 +161,7 @@ STEP_MODEL=step-3.5-flash-2603
 |------|------|
 | 体验意图入口 | 首页按「想要什么感觉」推荐剧本类型；老玩家显示个性化推荐横幅 |
 | AI 剧本生成 | 分步问卷 → Claude 生成完整剧本（公共故事 / 角色私密剧本 / 线索卡 / 阶段 / 真相） |
-| 上传剧本解析 | TXT / Markdown 原生支持，PDF / DOCX 需装可选依赖；Claude 结构化提取 + 差异化校验告警 |
+| 上传剧本解析 | TXT / Markdown / PDF / DOCX；服务端限制 10 MiB 文件与 100 万字符提取文本，Claude 结构化提取 + 差异化校验告警 |
 | 两种玩家模式 | 角色扮演（持有私密剧本+胜利条件）/ 侦探（无身份，自由审讯） |
 | 我的剧本面板 | 角色扮演显示「玩法指引 + 公开身份 + 私密背景/秘密/目标/胜利条件」整本剧本（每段附说明）；侦探模式提供专属「玩法指引」tab |
 | 角色 Agent | 信息隔离：每个角色只看公共剧本 + 自己的私密剧本；流式发言；私聊时明确针对玩家发问直接作答（区分公聊/私聊上下文） |
@@ -206,19 +208,20 @@ prisma/schema.prisma   # 数据模型（User.passwordHash / GameSession.phaseSta
 types/game.ts          # 全局类型
 ```
 
-## 上传 PDF / Word（可选）
+## v1.8 生产加固
 
-TXT / Markdown 开箱即用。要解析 PDF / DOCX，安装可选依赖即可（构建时已用 `IgnorePlugin` 容忍其缺失）：
-
-```bash
-npm i mammoth pdf-parse
-```
+- 真相与全角色秘密只在 `COMPLETED` 后由复盘接口公开。
+- 投票、私聊、举证、发言和阶段推进由服务端状态/能力门禁约束，不能依赖前端隐藏按钮。
+- 开局与阶段确定性状态使用数据库事务；LLM/TTS 作为可失败副作用留在事务外。
+- LLM 等待过程显示阶段切换与逐角色进度，不再呈现无反馈的黑箱等待。
+- 登录、注册、LLM、TTS、ASR、上传均有输入预算或数据库限流。
+- E2E 包含提前复盘、提前投票、伪造私聊和跨游客访问四条负向检查。
 
 ## 与 Tech Spec 的差异（务实取舍）
 
 - **DB**：本地用 SQLite 替代 Supabase Postgres（schema 兼容，可一键切换）。
 - **枚举/数组**：SQLite 用字符串 + JSON 字段承载，取值集中在 `lib/constants.ts`。
-- **认证**：V1 单用户、免登录，固定一个本地用户（`local-user`）。Supabase Auth 留待接入。
+- **认证**：Supabase Auth 登录用户 + 独立签名游客身份；旧 `local-user` 仅保留历史数据兼容。
 - **实时通信**：用「POST 返回 SSE 流」实现流式 Agent 回复，未引入独立的订阅式 stream 端点 / Redis。
 - **结局判定**：还原本的"时间线还原准确度评分"、恐怖本的"行为路径分支"做了合理简化（指认正确/做出抉择即达成），核心闭环完整。
 
@@ -245,5 +248,4 @@ npm i mammoth pdf-parse
 ## 尚未实现（更远规划）
 
 - 多人 / CP 本
-- 切换到 Supabase Postgres + Supabase Auth 的生产级部署
 - 服务端会话表（当前为无状态签名 cookie + tokenVersion 吊销，不记录每个设备的独立会话明细）

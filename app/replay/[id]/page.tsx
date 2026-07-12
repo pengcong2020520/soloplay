@@ -1,5 +1,6 @@
 import ReplayClient from "./ReplayClient";
 
-export default function ReplayPage({ params }: { params: { id: string } }) {
+export default async function ReplayPage(props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   return <ReplayClient sessionId={params.id} />;
 }

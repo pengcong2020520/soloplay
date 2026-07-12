@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { loadSession, getCurrentPhase, getPlayerCharacter } from "@/lib/game/session";
+import { getCurrentPhase, getPlayerCharacter } from "@/lib/game/session";
 import { resolveUserId } from "@/lib/auth/current-user";
 import { sseResponse } from "@/lib/sse";
 import {
@@ -25,6 +25,11 @@ import {
   PlayerMode,
   PUBLIC_CHANNEL_KEY,
 } from "@/lib/constants";
+import { requireGameCapability, requirePlayerPrivateChannel } from "@/lib/game/authorization";
+import { readJson } from "@/lib/http/body";
+import { errorMessage } from "@/lib/http/errors";
+import { z } from "zod";
+import { enforceRateLimit } from "@/lib/http/rate-limit";
 
 export const maxDuration = 120;
 
@@ -33,40 +38,45 @@ export const maxDuration = 120;
  * 服务端先落库玩家消息，再让相关 AI 角色流式回应。
  * Body: { channelType, channelKey, content }
  */
-export async function POST(
-  req: NextRequest,
-  { params }: { params: { id: string } }
-) {
-  const body = await req.json();
-  const channelType: string = body.channelType ?? ChannelType.PUBLIC;
-  const channelKey: string = body.channelKey ?? PUBLIC_CHANNEL_KEY;
-  const content: string = (body.content ?? "").trim();
-
-  const userId = await resolveUserId();
-  const loaded = await loadSession(params.id, userId);
-  if (!loaded) {
+export async function POST(req: NextRequest, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
+  let parsed: { channelType: string; channelKey: string; content: string };
+  try {
+    parsed = await readJson(
+      req,
+      z.object({
+        channelType: z.enum([ChannelType.PUBLIC, ChannelType.PRIVATE]).default(ChannelType.PUBLIC),
+        channelKey: z.string().min(1).max(160).default(PUBLIC_CHANNEL_KEY),
+        content: z.string().trim().min(1, "消息不能为空").max(4000, "单条消息最多 4000 字"),
+      }),
+      20 * 1024
+    );
+  } catch (error) {
     return sseResponse(async (send) => {
-      send({ type: "ERROR", message: "未找到会话" });
+      send({ type: "ERROR", message: errorMessage(error) });
+    });
+  }
+  const { channelType, channelKey, content } = parsed;
+
+  let loaded;
+  try {
+    const userId = await resolveUserId();
+    await enforceRateLimit({ key: userId, bucket: "game-message", limit: 30, windowSec: 60 });
+    loaded = await requireGameCapability({
+      sessionId: params.id,
+      userId,
+      capability: channelType === ChannelType.PRIVATE ? "PRIVATE_CHAT" : "PUBLIC_CHAT",
+    });
+    if (channelType === ChannelType.PUBLIC && channelKey !== PUBLIC_CHANNEL_KEY) {
+      throw new Error("公共消息必须发送到公共频道");
+    }
+    if (channelType === ChannelType.PRIVATE) requirePlayerPrivateChannel(loaded, channelKey);
+  } catch (error) {
+    return sseResponse(async (send) => {
+      send({ type: "ERROR", message: errorMessage(error) });
     });
   }
   const phase = getCurrentPhase(loaded);
-
-  // 权限校验
-  if (channelType === ChannelType.PUBLIC && !phase.permissions.publicChat) {
-    return sseResponse(async (send) => {
-      send({ type: "ERROR", message: `当前阶段「${phase.name}」尚未开放公共发言。` });
-    });
-  }
-  if (channelType === ChannelType.PRIVATE && !phase.permissions.privateChat) {
-    return sseResponse(async (send) => {
-      send({ type: "ERROR", message: `当前阶段「${phase.name}」尚未开放私聊。` });
-    });
-  }
-  if (!content) {
-    return sseResponse(async (send) => {
-      send({ type: "ERROR", message: "消息不能为空" });
-    });
-  }
 
   // 玩家发言人信息
   const playerSc = getPlayerCharacter(loaded);
@@ -110,12 +120,7 @@ export async function POST(
     // 2. 决定哪些角色回应
     if (channelType === ChannelType.PRIVATE) {
       // 私聊：channelKey = player-<characterId>，回应方为该角色
-      const otherId = channelKey
-        .split("-")
-        .find((id) => id !== "player");
-      const target = loaded.sessionCharacters.find(
-        (sc) => sc.character.id === otherId
-      );
+      const target = requirePlayerPrivateChannel(loaded, channelKey);
       if (target) {
         // 私聊指令：明确告知这是 1:1 密谈，必须针对玩家刚说的话作答，不要自说自话。
         const privateDirective = `（这是只有你和"${playerName}"两人的私下密谈，没有旁人在场。）${playerName}私下对你说："${content}"。请直接回应 ta 本人：针对 ta 刚才说的话作答，可以比公开场合更坦诚，也可以试探、反问、结盟或有所保留，但不要复述你的公开发言，也不要自言自语。`;

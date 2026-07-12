@@ -23,7 +23,6 @@ export async function extractText(
 
   if (lower.endsWith(".docx") || mimeType.includes("wordprocessingml")) {
     try {
-      // @ts-ignore 可选依赖
       const mammoth = await import("mammoth");
       const result = await mammoth.extractRawText({ buffer });
       return result.value;
@@ -36,10 +35,14 @@ export async function extractText(
 
   if (lower.endsWith(".pdf") || mimeType === "application/pdf") {
     try {
-      // @ts-ignore 可选依赖
-      const pdfParse = (await import("pdf-parse")).default;
-      const data = await pdfParse(buffer);
-      return data.text;
+      const { PDFParse } = await import("pdf-parse");
+      const parser = new PDFParse({ data: buffer });
+      try {
+        const data = await parser.getText();
+        return data.text;
+      } finally {
+        await parser.destroy();
+      }
     } catch {
       throw new Error(
         "解析 PDF 需要 pdf-parse 依赖。请运行 `npm i pdf-parse`，或改用 TXT/Markdown 上传。"

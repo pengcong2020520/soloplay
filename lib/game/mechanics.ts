@@ -1,4 +1,3 @@
-import { prisma } from "@/lib/db/prisma";
 import { ChannelType, SenderType, PUBLIC_CHANNEL_KEY } from "@/lib/constants";
 import type { ScriptType } from "@/lib/constants";
 import type { GameEvent } from "@/types/game";

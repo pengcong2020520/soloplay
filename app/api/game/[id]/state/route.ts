@@ -15,10 +15,8 @@ import { clueCardToDto } from "@/lib/game/clue-director";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(
-  _req: NextRequest,
-  { params }: { params: { id: string } }
-) {
+export async function GET(_req: NextRequest, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const userId = await resolveUserId();
   const loaded = await loadSession(params.id, userId);
   if (!loaded) return NextResponse.json({ error: "未找到会话" }, { status: 404 });

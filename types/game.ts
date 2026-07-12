@@ -214,6 +214,7 @@ export interface ClueActionDTO {
 
 export type GameEvent =
   | { type: "AGENT_STATUS_CHANGED"; agentId: string; agentName: string; status: AgentRuntimeStatus; reason?: string }
+  | { type: "OPERATION_PROGRESS"; operation: "PHASE_TRANSITION" | "PLAYER_TURN" | "VOTING"; completed: number; total: number; message: string }
   | { type: "DM_PHASE_ASSESSMENT"; status: PhaseAssessmentStatus; summary: string; checklist: PhaseChecklistItem[]; focusTopic?: string; consensus?: ConsensusState }
   | { type: "DISCUSSION_MODE_CHANGED"; enabled: boolean; reason?: string }
   | { type: "MESSAGE_STREAM"; chunk: string; messageId: string; sender: SenderInfo }
