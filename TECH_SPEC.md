@@ -418,6 +418,8 @@ scripts/e2e-smoke.mjs
 
 实施校准：`postSse` 已支持独立 `AbortSignal`；`sseResponse` 在客户端取消后停止向关闭 controller 写入，但允许服务端当前角色安全收口并执行玩家消息 yield 检查。`tts-playback` 已持有 `currentItem/currentEndWaiter/playbackGeneration`，所有中断路径都会且只会结算一次 callback 与 Promise。`GameClient` 已拆分前台 `busy`、`playerSending` 和 `backgroundDiscussion` 状态，玩家消息不再把后台讨论或语音当作提交前置条件。`next-phase` 只同步提交阶段状态、DM 开场和确定性阶段事件；可能调用模型的角色摘要、阶段判断与角色密谈通过 `PHASE_AMBIENCE` 进入同一个可抢占后台通道，且优先于自动讨论，避免阶段标题已更新而输入仍被尾部 AI 工作锁住。完整 hook 级物理拆分仍可继续进行，但玩家优先级与中断边界已经从单一 `busy` 中解耦并有回归门禁。
 
+生产状态读取校准：`loadSession` 在完成首个会话归属查询后，并发读取剧本、会话角色和已发放线索；`/state` 同时并发预取完整线索卡。这样保持鉴权与响应结构不变，同时把 Vercel 到 Supabase 的关键状态刷新从多轮串行往返压缩为两轮依赖深度。
+
 ### 1.0.1 当前不引入 Redis 的原则
 
 当前游戏是单人本地会话，短期记忆主要用于“当前局的可复盘状态”和“前端播放/展示队列”。因此：

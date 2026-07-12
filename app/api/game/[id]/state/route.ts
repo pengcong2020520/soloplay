@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db/prisma";
 import {
   loadSession,
   getCurrentPhase,
@@ -18,18 +17,13 @@ export const dynamic = "force-dynamic";
 export async function GET(_req: NextRequest, props: { params: Promise<{ id: string }> }) {
   const params = await props.params;
   const userId = await resolveUserId();
-  const loaded = await loadSession(params.id, userId);
+  // 会话归属确认后，完整线索卡与剧本/角色在 loadSession 内同批并发读取。
+  const loaded = await loadSession(params.id, userId, { includeReleasedClueCards: true });
   if (!loaded) return NextResponse.json({ error: "未找到会话" }, { status: 404 });
+  const releases = loaded.clueReleases ?? [];
 
   const phase = getCurrentPhase(loaded);
   const playerSc = getPlayerCharacter(loaded);
-
-  // 已发布的线索卡
-  const releases = await prisma.clueRelease.findMany({
-    where: { sessionId: params.id },
-    orderBy: { releasedAt: "asc" },
-    include: { clueCard: true },
-  });
 
   return NextResponse.json({
     sessionId: loaded.session.id,
