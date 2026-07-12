@@ -1,8 +1,8 @@
 # AI 单人剧本杀游戏 — 技术规格文档 (Tech Spec)
 
-**版本**: v1.8.1
+**版本**: v1.9
 **日期**: 2026-07-12
-**配套文档**: PRD v1.8.1
+**配套文档**: PRD v1.9
 
 ### 版本记录
 
@@ -23,6 +23,8 @@
 | v1.7.1 | 2026-07-11 | 第八轮第一遍文档更新：校准 `main@a3be721` 的真实代码、依赖、构建、SQLite 初始化、E2E、鉴权、生命周期与资源边界，明确当前仍属于本地可演示原型 |
 | v1.8 | 2026-07-11 | 第八轮第二遍文档更新：设计服务端能力门禁、独立游客身份、请求预算、原子生命周期、Next.js 16 迁移与可执行验收体系 |
 | v1.8.1 | 2026-07-12 | 开发后校准：落地 proxy 签名游客、authorization 门禁、事务化开局/阶段确定性状态、RateLimitBucket、Next 16/React 19、flat ESLint、unit/API/E2E 负向门禁 |
+| v1.8.2 | 2026-07-12 | 第九轮第一遍文档更新：校准 Production Step 实测、全局 busy、TTS 展示门禁、不可抢占自动讨论与 GameClient 责任耦合现状 |
+| v1.9 | 2026-07-12 | 第九轮第二遍文档更新：设计玩家优先调度器、可抢占后台讨论、非阻塞 TTS、操作状态拆分和生产延迟验收体系 |
 
 > 文档维护规范：每次新增功能或调整整体技术架构前，必须先阅读 PRD 与 Tech Spec；先更新文档以校准当前实现，再将新增功能与架构写入文档；经用户确认后再进入实现。
 
@@ -219,6 +221,202 @@ npm run verify     lint + typecheck + test + test:api + build
 E2E 不再靠“按钮可能存在就继续”的宽松逻辑。每个关键状态必须有明确断言：阶段 0 的 `游戏开始` 唯一可点、玩家自我介绍后进入阶段 2、非投票阶段 vote 返回稳定错误、完成前 replay 不含 `murderSummary`、完成后复盘可见真相、console/page error 为零。
 
 实施结果：`proxy.ts` 在首个页面/API 前固定签名 guest cookie；`lib/game/authorization.ts` 统一复盘、投票、发言、私聊和举证门禁；开局与“阶段 CAS + 确定性线索/消息”分别在单事务内完成；外部生成仍在事务外并通过 SSE `OPERATION_PROGRESS` 持续反馈。限流桶持久化到 SQLite/Postgres，生产准备脚本在 `db push` 后重放 RLS。Next 16.2/React 19.2 已通过 Turbopack production build。未在本轮完成的 `GameClient` 行为等价拆分和版本化 migration 继续列为 v1.8.x 工程债务，不阻塞本轮安全/体验门禁。
+
+#### 1.0.6 生产交互编排校准（v1.8.2）
+
+正式域名的真实 Step 对局证明 provider、数据库和 SSE 主链路可用；当前主要瓶颈位于客户端编排，而非单一外部服务：
+
+```text
+GameClient.tsx
+  busy ─────────────┬─ 自动讨论 GROUP_DISCUSS
+                    ├─ 玩家消息 /message
+                    ├─ 阶段推进 /next-phase
+                    ├─ 玩家命令 /player-command
+                    └─ 线索动作 /clue-action
+
+TTS playback active ─┬─ 控制 AI 消息何时进入公屏
+                     ├─ 阻止 pendingPlayerMessage 提交
+                     └─ 阻止多种玩家动作
+```
+
+当前具体实现事实：
+
+- `GameClient.tsx` 为 1,982 行；自动讨论、SSE 事件归并、TTS、ASR、玩家 pending 队列、阶段计时和主要布局在同一组件。
+- `queueOrSubmitPlayerMessage()` 在 `busy || speechActive` 时只写 `pendingPlayerMessage`；对应 effect 必须等待 `busy=false && speechActive=false` 才调用 `/message`。
+- `sendCommand("GROUP_DISCUSS")` 设置全局 `busy=true`，服务端 `runPublicGroupDiscussion(..., { turns: 3 })` 串行完成整轮后才释放；循环不会检查是否出现更新的玩家消息。
+- `enqueueDisplayMessage()` 在自动朗读开启时把 AI 消息延迟到 TTS `onStart` 才写入可见消息列表；因此语音生成/播放时延同时成为文本展示时延。
+- `tts-playback.ts` 维护全局单队列、预取 2 段、每段最多 220 字，队列最长 64 项；没有“玩家抢话”“丢弃旧自动讨论语音但保留文本”和当前 item 可完成中断的正式接口。
+- `postSse()` 不接受 `AbortSignal`，客户端不能区分或取消自动讨论请求；服务端也没有在角色轮次间检查玩家是否已经介入。
+- `PrivateChat` 仍以局部 `busy` 禁用输入；线索和阶段操作继续接收组合后的 `busy || speechActive`，状态语义不透明。
+- Production Step 实测所有关键请求为 200，说明本轮应优先修复调度、展示与抢占机制，同时保留现有 provider、鉴权、事务和限流边界。
+
+#### 1.0.7 v1.9 玩家优先编排架构
+
+v1.9 不引入新的基础设施，继续使用 Next.js Route Handler + Prisma + SSE。核心变化是把“谁能占用舞台”从全局布尔值改成有优先级的操作模型：
+
+```typescript
+type ForegroundOperation =
+  | "PLAYER_MESSAGE"
+  | "PLAYER_COMMAND"
+  | "CLUE_ACTION"
+  | "PHASE_ADVANCE"
+  | "VOTE"
+  | null;
+
+interface GameRuntimeOperations {
+  foreground: ForegroundOperation;
+  backgroundDiscussion: "IDLE" | "SCHEDULED" | "RUNNING" | "YIELDING";
+  playerSending: boolean;
+  speechActive: boolean;
+}
+```
+
+优先级规则：
+
+```text
+玩家发送/指令/举证/投票
+  > 当前 AI 生成轮次的安全收口
+  > DM 必要阶段宣告
+  > 自动讨论下一位角色
+  > TTS 预取与排队播放
+```
+
+建议模块边界：
+
+```text
+app/game/[id]/GameClient.tsx
+  ├─ hooks/use-player-turn-controller.ts
+  │    ├─ 玩家草稿与发送状态
+  │    ├─ player-priority 抢话
+  │    └─ 玩家消息 SSE
+  ├─ hooks/use-auto-discussion.ts
+  │    ├─ 空闲调度
+  │    ├─ background operation
+  │    └─ cancel/yield
+  ├─ hooks/use-game-operation.ts
+  │    └─ 前台操作状态与错误恢复
+  └─ components/game/tts-playback.ts
+       ├─ interruptForPlayerTurn()
+       ├─ clearForPhaseBoundary()
+       └─ 完整 current item 生命周期
+```
+
+客户端玩家抢话流程：
+
+```text
+玩家点击发送
+  → 清除尚未触发的自动讨论 timer
+  → 标记 backgroundDiscussion=YIELDING
+  → abort 当前自动讨论 SSE 的客户端消费
+  → interruptForPlayerTurn(): 当前/排队旧语音安全结束并保留文字
+  → 立即 POST /message（不等待 background busy/speechActive）
+  → 收到玩家 MESSAGE_COMPLETE 后立即展示“你”的消息
+  → 定向角色回应进入新的文本/TTS 队列
+```
+
+`postSse` 接口增量：
+
+```typescript
+interface PostSseOptions {
+  signal?: AbortSignal;
+  onResponse?: (response: Response) => void;
+}
+
+async function postSse(
+  url: string,
+  body: unknown,
+  onEvent: (event: GameEvent) => void,
+  options?: PostSseOptions
+): Promise<void>;
+```
+
+- `AbortError` 是受控取消，不写入系统错误气泡。
+- 玩家消息使用独立 controller；只允许取消后台 `GROUP_DISCUSS`，不能复用 controller 误取消玩家请求。
+- 即使客户端取消消费，服务端仍需独立做 yield 检查，避免无意义继续调用多个 Agent。
+
+服务端自动讨论抢占：
+
+```typescript
+interface GroupDiscussionOptions {
+  turns?: number;               // v1.9 默认 2
+  topic?: string;
+  startedAt?: Date;
+  yieldToNewPlayerMessage?: boolean;
+}
+
+async function shouldYieldToPlayer(sessionId: string, startedAt: Date) {
+  return prisma.message.count({
+    where: {
+      sessionId,
+      senderType: "PLAYER",
+      createdAt: { gte: startedAt },
+    },
+  }).then((count) => count > 0);
+}
+```
+
+- 自动讨论开始时记录 `startedAt`。
+- 每名角色开始前（首名除外）和完成后检查是否有更新的玩家消息；若有，停止循环并发送 `DISCUSSION_MODE_CHANGED`/运行状态事件表示已让路。
+- `/message` 先落库玩家消息再生成回应，因此并发到达时 yield 查询可以稳定观察到玩家意图。
+- 玩家点名问题沿用 `planPublicResponders`，目标角色优先且 `maxSpeakers` 默认 2。
+
+TTS 生命周期修正：
+
+```typescript
+interface TtsQueueItem {
+  id: string;
+  phase?: number;
+  source?: "DM" | "AUTO_DISCUSSION" | "PLAYER_RESPONSE" | "MANUAL";
+  // existing profile/callbacks/promise fields
+}
+
+function interruptForPlayerTurn(): void;
+function clearForPhaseBoundary(nextPhase: number): void;
+```
+
+- `queueTtsPlayback` 的 `onStart` 只改变发言状态，不再负责把消息写入公屏；`MESSAGE_COMPLETE` 收到后立即 `appendDisplayMessage`。
+- 模块保存 `currentItem`，停止当前 audio 时必须执行一次且仅一次 `onFinish`/`resolve`，并回收 object URL。
+- `interruptForPlayerTurn()` 先安全完成 current item，再对旧 queue 逐项执行 `onSkip`/`onFinish`/`resolve`；不删除已经显示的文本。
+- TTS `active` 只用于状态和音频控件，不参与玩家消息、线索、剧本阅读和普通阶段操作的可用性判断。
+
+加载与恢复：
+
+```typescript
+type GameBootstrapStage =
+  | "IDENTITY"
+  | "SESSION"
+  | "CASE_FILE"
+  | "DM_READY"
+  | "READY"
+  | "ERROR";
+```
+
+- 初始化请求分别检查 HTTP 状态；不得直接对失败响应执行 `json()` 后永久等待。
+- 12 秒后显示恢复操作，重试必须复用同一 sessionId，不重复创建会话。
+- 初始化错误保留稳定错误码和 retry，返回大厅为始终可用的安全出口。
+
+验证增量：
+
+```text
+tests/tts-playback.test.ts
+  - current item 中断只完成一次
+  - queued item 跳过后 promise 全部 resolve
+  - 文本展示不依赖 TTS onStart
+
+tests/group-discussion.test.ts
+  - 无玩家介入最多生成 2 位
+  - 首位之后出现玩家消息，第二位不启动
+
+scripts/e2e-smoke.mjs
+  - TTS 开 + 自动讨论运行时发送玩家问题
+  - 断言玩家消息先于后续无关 Agent
+  - 断言被点名角色首个回应
+  - 断言输入/剧本/线索在 backgroundDiscussion 时可操作
+```
+
+对抗审查必须覆盖：客户端取消但服务端继续、两条玩家消息快速连续提交、阶段切换时旧 SSE 返回、TTS 中断与 `onended` 竞态、AbortError 被误显示为错误、玩家消息与自动讨论同时写库的顺序、Step 超时后 operation 未释放。
+
+实施校准：`postSse` 已支持独立 `AbortSignal`；`sseResponse` 在客户端取消后停止向关闭 controller 写入，但允许服务端当前角色安全收口并执行玩家消息 yield 检查。`tts-playback` 已持有 `currentItem/currentEndWaiter/playbackGeneration`，所有中断路径都会且只会结算一次 callback 与 Promise。`GameClient` 已拆分前台 `busy`、`playerSending` 和 `backgroundDiscussion` 状态，玩家消息不再把后台讨论或语音当作提交前置条件。完整 hook 级物理拆分仍可继续进行，但玩家优先级与中断边界已经从单一 `busy` 中解耦并有回归门禁。
 
 ### 1.0.1 当前不引入 Redis 的原则
 

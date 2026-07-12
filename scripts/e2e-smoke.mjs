@@ -192,16 +192,70 @@ try {
   log("  ✓ DM 已自动推进到后续讨论/搜证阶段");
 
   // ── 6. 推进到自由交流阶段并玩家发言 ──
-  step(6, "自由交流阶段 + 玩家发言");
+  step(6, "自由交流阶段 + 自动讨论中玩家抢话");
   // 等输入框开放（自由交流阶段开放公共发言）
   const textarea = page.locator("textarea");
   let posted = false;
   for (let i = 0; i < 30; i++) {
     if ((await textarea.count()) > 0 && (await textarea.first().isEnabled().catch(() => false))) {
-      await textarea.first().fill("大家昨晚都在哪里？请如实说明。");
+      for (let readyPoll = 0; readyPoll < 120; readyPoll++) {
+        const placeholder = await textarea.first().getAttribute("placeholder");
+        if (!placeholder?.includes("前台操作处理中")) break;
+        await page.waitForTimeout(250);
+      }
+      const stateForPriority = await ctx.request.get(`${BASE}/api/game/${sessionId}/state`).then((r) => r.json());
+      const target = stateForPriority.characters?.find((character) => character.assignedTo === "AI");
+      if (!target) fail("玩家优先测试找不到可质询的 AI 角色");
+      const continueDiscussion = page.getByRole("button", { name: "立即续聊" });
+      if ((await continueDiscussion.count()) > 0 && (await continueDiscussion.first().isEnabled().catch(() => false))) {
+        await continueDiscussion.first().click();
+        await page.waitForTimeout(100);
+      }
+      const priorityQuestion = `${target.name}，请说明你昨夜一点到三点在哪里，有谁能证明？`;
+      await textarea.first().fill(priorityQuestion);
+      const sentAt = Date.now();
       await page.keyboard.press("Enter");
-      log("  ✓ 玩家发言已提交，等待 AI 回应…");
-      await page.waitForTimeout(10000);
+      let ackMs = null;
+      for (let ackPoll = 0; ackPoll < 50; ackPoll++) {
+        const messagePayload = await ctx.request
+          .get(`${BASE}/api/game/${sessionId}/messages?channelKey=public`)
+          .then((r) => r.json());
+        if ((messagePayload.messages ?? []).some((message) => message.senderType === "PLAYER" && message.content === priorityQuestion)) {
+          ackMs = Date.now() - sentAt;
+          break;
+        }
+        await page.waitForTimeout(100);
+      }
+      if (ackMs === null) fail("玩家抢话未进入服务端消息主链路");
+      if (ackMs > 5000) fail(`玩家消息确认过慢：${ackMs}ms`);
+      await page.locator("p").filter({ hasText: priorityQuestion }).first().waitFor({ state: "visible", timeout: 5000 });
+      const waitingCopy = await page.getByText("等待上一位发言结束", { exact: true }).count();
+      if (waitingCopy > 0) fail("玩家消息仍被旧的等待队列阻塞");
+      log(`  ✓ 玩家抢话 ${ackMs}ms 内进入公屏，等待 ${target.name} 定向回应…`);
+
+      let directed = false;
+      for (let poll = 0; poll < 60; poll++) {
+        const messagePayload = await ctx.request
+          .get(`${BASE}/api/game/${sessionId}/messages?channelKey=public`)
+          .then((r) => r.json());
+        const allMessages = messagePayload.messages ?? [];
+        const playerIndex = allMessages.findIndex((message) => message.senderType === "PLAYER" && message.content === priorityQuestion);
+        if (playerIndex >= 0) {
+          const replies = allMessages
+            .slice(playerIndex + 1)
+            .filter((message) => message.senderType === "AI_CHARACTER")
+            .slice(0, 2);
+          const targetIndex = replies.findIndex((message) => message.senderName === target.name);
+          if (targetIndex >= 0) {
+            if (targetIndex > 1) fail("玩家问题之后出现超过一位无关自动发言");
+            directed = true;
+            break;
+          }
+        }
+        await page.waitForTimeout(500);
+      }
+      if (!directed) fail(`未观察到被点名角色 ${target.name} 的优先回应`);
+      log("  ✓ 旧自动讨论最多收口一位，点名角色随后优先回应");
       posted = true;
       break;
     }

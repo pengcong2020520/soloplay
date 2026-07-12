@@ -190,12 +190,19 @@ export function pickRespondersForPublic(
 export async function runPublicGroupDiscussion(
   loaded: LoadedSession,
   send: (e: GameEvent) => void,
-  opts: { turns?: number; topic?: string } = {}
-): Promise<void> {
+  opts: {
+    turns?: number;
+    topic?: string;
+    startedAt?: Date;
+    yieldToNewPlayerMessage?: boolean;
+  } = {}
+): Promise<{ yielded: boolean; turnsCompleted: number }> {
   const ai = getAiCharacters(loaded).map((sc) => sc.character);
-  if (ai.length === 0) return;
+  if (ai.length === 0) return { yielded: false, turnsCompleted: 0 };
 
-  const turns = Math.max(1, Math.min(opts.turns ?? 3, ai.length));
+  const turns = Math.max(1, Math.min(opts.turns ?? 2, ai.length));
+  const startedAt = opts.startedAt ?? new Date();
+  const yieldToPlayer = opts.yieldToNewPlayerMessage ?? true;
   // 用已有公共消息数派生起点，使每次点击轮换不同的人先开口（稳定、可复现，不依赖随机源）
   const [msgCount, recentAiMessages] = await Promise.all([
     prisma.message.count({
@@ -218,8 +225,20 @@ export async function runPublicGroupDiscussion(
   const spokenIds = new Set<string>();
   let previousContent = opts.topic ?? latestAiMessage?.content ?? "";
   let previousSpeakerId: string | undefined = opts.topic ? undefined : latestAiMessage?.senderId;
+  let turnsCompleted = 0;
 
   for (let i = 0; i < turns; i++) {
+    const playerHasPriority = i > 0 && yieldToPlayer
+      ? await hasNewPlayerMessage(loaded.session.id, startedAt)
+      : false;
+    if (shouldYieldGroupDiscussion(i, yieldToPlayer, playerHasPriority)) {
+      send({
+        type: "DISCUSSION_MODE_CHANGED",
+        enabled: true,
+        reason: "玩家已经发言，自动讨论已让路。",
+      });
+      return { yielded: true, turnsCompleted };
+    }
     let planned =
       previousContent
         ? pickNextGroupSpeaker(loaded, previousContent, {
@@ -256,7 +275,29 @@ export async function runPublicGroupDiscussion(
     );
     recentContents = [previousContent, ...recentContents].slice(0, 5);
     previousSpeakerId = speaker.id;
+    turnsCompleted += 1;
   }
+
+  return { yielded: false, turnsCompleted };
+}
+
+export async function hasNewPlayerMessage(sessionId: string, startedAt: Date) {
+  const count = await prisma.message.count({
+    where: {
+      sessionId,
+      senderType: SenderType.PLAYER,
+      createdAt: { gte: startedAt },
+    },
+  });
+  return count > 0;
+}
+
+export function shouldYieldGroupDiscussion(
+  turnIndex: number,
+  yieldToNewPlayerMessage: boolean,
+  hasNewPlayerMessageSinceStart: boolean
+) {
+  return turnIndex > 0 && yieldToNewPlayerMessage && hasNewPlayerMessageSinceStart;
 }
 
 /**

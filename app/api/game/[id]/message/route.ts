@@ -6,7 +6,6 @@ import {
   saveMessage,
   streamCharacterTurn,
   streamDMTurn,
-  runPublicGroupDiscussion,
 } from "@/lib/game/turn";
 import {
   analyzeDialogueTargets,
@@ -15,7 +14,6 @@ import {
 } from "@/lib/game/conversation-director";
 import {
   getSequentialCompletionDirective,
-  isFreeDiscussionPhase,
   shouldAutoAdvanceAfterPlayerSpeech,
 } from "@/lib/game/phase-flow";
 import { emitPhaseAssessment, maybeAutoAdvancePhase } from "@/lib/game/phase-director";
@@ -181,9 +179,6 @@ export async function POST(req: NextRequest, props: { params: Promise<{ id: stri
       recentContents = [reply, ...recentContents].slice(0, 5);
     }
 
-    if (isFreeDiscussionPhase(phase) && responders.length > 0) {
-      await runPublicGroupDiscussion(loaded, send, { turns: 1, topic: content.slice(0, 80) });
-    }
     await maybeAutoAdvancePhase(loaded, send, { source: "PLAYER_MESSAGE" });
   });
 }
