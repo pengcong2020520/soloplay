@@ -1,18 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db/prisma";
 import { parseJson } from "@/lib/utils";
-import { assertSessionOwner } from "@/lib/auth/current-user";
+import { resolveUserId } from "@/lib/auth/current-user";
+import { requireGameCapability } from "@/lib/game/authorization";
+import { errorResponse } from "@/lib/http/errors";
 
 export const dynamic = "force-dynamic";
 
 /** 复盘数据：真相、全角色私密剧本、全部消息（含私聊）、投票、胜负 */
-export async function GET(
-  _req: NextRequest,
-  { params }: { params: { id: string } }
-) {
-  const auth = await assertSessionOwner(params.id);
-  if (!auth.ok) return NextResponse.json({ error: auth.reason }, { status: 403 });
-  const session = auth.session;
+export async function GET(_req: NextRequest, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
+  try {
+  const userId = await resolveUserId();
+  const loaded = await requireGameCapability({ sessionId: params.id, userId, capability: "REPLAY" });
+  const session = loaded.session;
 
   const script = await prisma.script.findUnique({
     where: { id: session.scriptId },
@@ -97,4 +98,7 @@ export async function GET(
       reason: v.reason,
     })),
   });
+  } catch (error) {
+    return errorResponse(error);
+  }
 }

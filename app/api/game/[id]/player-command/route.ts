@@ -22,6 +22,10 @@ import { isSequentialCharacterPhase } from "@/lib/game/phase-flow";
 import { assessPhaseProgress, emitPhaseAssessment, maybeAutoAdvancePhase } from "@/lib/game/phase-director";
 import { buildDmClueReleaseMetadata, clueCardToDto } from "@/lib/game/clue-director";
 import type { ConsensusState } from "@/types/game";
+import { readJson } from "@/lib/http/body";
+import { errorMessage } from "@/lib/http/errors";
+import { z } from "zod";
+import { enforceRateLimit } from "@/lib/http/rate-limit";
 
 export const maxDuration = 120;
 
@@ -29,20 +33,37 @@ export const maxDuration = 120;
  * 玩家节奏控制指令。
  * Body: { command, params? }
  */
-export async function POST(
-  req: NextRequest,
-  { params }: { params: { id: string } }
-) {
-  const body = await req.json();
+export async function POST(req: NextRequest, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
+  let body;
+  try {
+    body = await readJson(req, z.object({
+      command: z.string().min(1).max(80),
+      params: z.record(z.string(), z.unknown()).optional(),
+    }), 16 * 1024);
+  } catch (error) {
+    return sseResponse(async (send) => send({ type: "ERROR", message: errorMessage(error) }));
+  }
   const command: string = body.command;
   const cmdParams = body.params ?? {};
 
   const userId = await resolveUserId();
+  try {
+    await enforceRateLimit({ key: userId, bucket: "game-command", limit: 24, windowSec: 60 });
+  } catch (error) {
+    return sseResponse(async (send) => send({ type: "ERROR", message: errorMessage(error) }));
+  }
   const loaded = await loadSession(params.id, userId);
   if (!loaded) {
     return sseResponse(async (send) => send({ type: "ERROR", message: "未找到会话" }));
   }
   const phase = getCurrentPhase(loaded);
+  if (command === "RESUME" && loaded.session.status !== GameStatus.PAUSED) {
+    return sseResponse(async (send) => send({ type: "ERROR", message: "只有已暂停的游戏可以继续。" }));
+  }
+  if (command !== "RESUME" && loaded.session.status !== GameStatus.IN_PROGRESS) {
+    return sseResponse(async (send) => send({ type: "ERROR", message: "当前游戏未处于进行中。" }));
+  }
 
   // PAUSE / RESUME 不需要 SSE 流，直接处理（但为统一前端，仍走 SSE）
   return sseResponse(async (send) => {
@@ -123,7 +144,7 @@ export async function POST(
         break;
       }
       case PlayerCommand.FOCUS_CHARACTER: {
-        const targetName: string | undefined = cmdParams.characterName;
+        const targetName = typeof cmdParams.characterName === "string" ? cmdParams.characterName : undefined;
         const target = loaded.sessionCharacters.find(
           (sc) => sc.character.name === targetName && sc.assignedTo === "AI"
         );

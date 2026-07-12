@@ -7,10 +7,8 @@ import { getCharacterAvatarUrl } from "@/lib/avatars";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(
-  _req: NextRequest,
-  { params }: { params: { id: string } }
-) {
+export async function GET(_req: NextRequest, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const userId = await resolveUserId();
   const script = await prisma.script.findUnique({
     where: { id: params.id },
@@ -46,10 +44,8 @@ export async function GET(
   });
 }
 
-export async function DELETE(
-  _req: NextRequest,
-  { params }: { params: { id: string } }
-) {
+export async function DELETE(_req: NextRequest, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const userId = await resolveUserId();
   // 用 deleteMany 带 userId 条件，确保只能删除自己的剧本（越权防护）
   const res = await prisma.script.deleteMany({

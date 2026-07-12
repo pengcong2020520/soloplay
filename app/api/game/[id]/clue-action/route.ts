@@ -2,7 +2,7 @@ import { NextRequest } from "next/server";
 import { prisma } from "@/lib/db/prisma";
 import { resolveUserId } from "@/lib/auth/current-user";
 import { sseResponse } from "@/lib/sse";
-import { loadSession, getCurrentPhase, getPlayerCharacter } from "@/lib/game/session";
+import { getPlayerCharacter } from "@/lib/game/session";
 import { saveMessage, streamCharacterTurn } from "@/lib/game/turn";
 import { emitPhaseAssessment, maybeAutoAdvancePhase } from "@/lib/game/phase-director";
 import {
@@ -15,33 +15,39 @@ import {
 } from "@/lib/game/clue-director";
 import { ChannelType, PlayerMode, PUBLIC_CHANNEL_KEY, SenderType } from "@/lib/constants";
 import type { ClueActionType } from "@/types/game";
+import { requireGameCapability } from "@/lib/game/authorization";
+import { readJson } from "@/lib/http/body";
+import { errorMessage } from "@/lib/http/errors";
+import { z } from "zod";
+import { enforceRateLimit } from "@/lib/http/rate-limit";
 
 export const maxDuration = 120;
 
-export async function POST(
-  req: NextRequest,
-  { params }: { params: { id: string } }
-) {
-  const body = await req.json();
-  const clueId = String(body.clueId ?? "");
+export async function POST(req: NextRequest, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
+  let body;
+  try {
+    body = await readJson(req, z.object({
+      clueId: z.string().min(1).max(128),
+      actionType: z.string().max(80).optional(),
+      targetCharacterId: z.string().max(128).optional(),
+      question: z.string().trim().max(2000).optional(),
+    }), 12 * 1024);
+  } catch (error) {
+    return sseResponse(async (send) => send({ type: "ERROR", message: errorMessage(error) }));
+  }
+  const clueId = body.clueId;
   const actionType = normalizeActionType(body.actionType);
   const targetCharacterId = typeof body.targetCharacterId === "string" ? body.targetCharacterId : undefined;
   const question = typeof body.question === "string" ? body.question.trim() : "";
 
   const userId = await resolveUserId();
-  const loaded = await loadSession(params.id, userId);
-  if (!loaded) {
-    return sseResponse(async (send) => send({ type: "ERROR", message: "未找到会话" }));
-  }
-
-  const phase = getCurrentPhase(loaded);
-  if (!phase.permissions.publicChat) {
-    return sseResponse(async (send) =>
-      send({ type: "ERROR", message: `当前阶段「${phase.name}」尚未开放公共举证。` })
-    );
-  }
-  if (!clueId) {
-    return sseResponse(async (send) => send({ type: "ERROR", message: "缺少线索卡。" }));
+  let loaded;
+  try {
+    await enforceRateLimit({ key: userId, bucket: "game-clue", limit: 20, windowSec: 60 });
+    loaded = await requireGameCapability({ sessionId: params.id, userId, capability: "CLUE_ACTION" });
+  } catch (error) {
+    return sseResponse(async (send) => send({ type: "ERROR", message: errorMessage(error) }));
   }
 
   const release = await prisma.clueRelease.findFirst({

@@ -6,7 +6,11 @@ import { resolveUserId } from "@/lib/auth/current-user";
 import { runAiVotes } from "@/lib/agents/vote-agent";
 import { tallyVotes } from "@/lib/game/vote-engine";
 import { judgeOutcome } from "@/lib/game/outcome";
-import { PlayerMode } from "@/lib/constants";
+import { GameStatus, PlayerMode } from "@/lib/constants";
+import { requireGameCapability } from "@/lib/game/authorization";
+import { AppError, errorResponse } from "@/lib/http/errors";
+import { readJson } from "@/lib/http/body";
+import { z } from "zod";
 
 export const maxDuration = 120;
 
@@ -14,24 +18,25 @@ export const maxDuration = 120;
  * 玩家提交投票，随后触发所有 AI 角色投票，汇总并判定结局。
  * Body: { targetId }
  */
-export async function POST(
-  req: NextRequest,
-  { params }: { params: { id: string } }
-) {
-  const { targetId } = await req.json();
+export async function POST(req: NextRequest, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
+  try {
+  const { targetId } = await readJson(req, z.object({ targetId: z.string().min(1).max(128) }));
 
   const userId = await resolveUserId();
-  const loaded = await loadSession(params.id, userId);
-  if (!loaded) return NextResponse.json({ error: "未找到会话" }, { status: 404 });
-
-  // 幂等：已投过则不重复
+  const owned = await loadSession(params.id, userId);
+  if (!owned) throw new AppError("SESSION_NOT_FOUND", "未找到会话或你无权访问。", 404);
   const existingPlayerVote = await prisma.vote.findFirst({
     where: { sessionId: params.id, voterId: "player" },
   });
+  // 首次投票必须经过阶段门禁；完成后的网络重试仍返回相同结果，不制造第二份票。
+  const loaded = existingPlayerVote && owned.session.status === GameStatus.COMPLETED
+    ? owned
+    : await requireGameCapability({ sessionId: params.id, userId, capability: "VOTE" });
 
   const target = loaded.sessionCharacters.find((sc) => sc.character.id === targetId);
   if (!target && !existingPlayerVote) {
-    return NextResponse.json({ error: "投票对象无效" }, { status: 400 });
+    throw new AppError("INVALID_VOTE_TARGET", "投票对象无效。", 400);
   }
 
   const playerSc = getPlayerCharacter(loaded);
@@ -79,4 +84,7 @@ export async function POST(
   const outcome = await judgeOutcome(loaded, topTargetName);
 
   return NextResponse.json({ results, outcome });
+  } catch (error) {
+    return errorResponse(error);
+  }
 }

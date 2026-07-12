@@ -27,6 +27,9 @@ import {
   PUBLIC_CHANNEL_KEY,
 } from "@/lib/constants";
 import { buildDmClueReleaseMetadata, clueCardToDto } from "@/lib/game/clue-director";
+import { requireGameCapability } from "@/lib/game/authorization";
+import { errorMessage } from "@/lib/http/errors";
+import { enforceRateLimit } from "@/lib/http/rate-limit";
 
 export const maxDuration = 120;
 
@@ -37,14 +40,15 @@ export const maxDuration = 120;
  * - 若新阶段有 RELEASE_CLUE 触发，发布对应 releasePhase 的线索卡
  * - 若新阶段是自我介绍/最终陈词，顺序点名 AI 角色发言
  */
-export async function POST(
-  _req: NextRequest,
-  { params }: { params: { id: string } }
-) {
-  const userId = await resolveUserId();
-  const loaded = await loadSession(params.id, userId);
-  if (!loaded) {
-    return sseResponse(async (send) => send({ type: "ERROR", message: "未找到会话" }));
+export async function POST(_req: NextRequest, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
+  let loaded;
+  try {
+    const userId = await resolveUserId();
+    await enforceRateLimit({ key: userId, bucket: "game-phase", limit: 12, windowSec: 60 });
+    loaded = await requireGameCapability({ sessionId: params.id, userId, capability: "ADVANCE_PHASE" });
+  } catch (error) {
+    return sseResponse(async (send) => send({ type: "ERROR", message: errorMessage(error) }));
   }
   const currentPhase = getCurrentPhase(loaded);
   const playerSc = getPlayerCharacter(loaded);
@@ -74,29 +78,77 @@ export async function POST(
       send({ type: "ERROR", message: "已经是最后一个阶段了。" })
     );
   }
+  const targetPhase = loaded.phases[nextPhaseIdx];
+  const plannedClueTriggers = targetPhase.dmTriggers.filter((trigger) => trigger.type === "RELEASE_CLUE");
+  const plannedClues = plannedClueTriggers.length
+    ? await selectCluesForTriggers(loaded.script.id, params.id, nextPhaseIdx, plannedClueTriggers)
+    : [];
 
   return sseResponse(async (send) => {
-    // 1. 更新阶段（CAS 幂等：仅当 DB 当前阶段仍等于触发时的值才推进，
-    //    防止前端倒计时 timer、手动点击、SKIP 三者并发重复推进。）
-    const cas = await prisma.gameSession.updateMany({
-      where: { id: params.id, currentPhase: loaded.currentPhase },
-      data: {
-        currentPhase: nextPhaseIdx,
-        phaseStartedAt: new Date(),
-        phaseHistory: JSON.stringify([
-          ...((loaded.session.phaseHistory &&
-            safeArr(loaded.session.phaseHistory)) ||
-            []),
-          { phase: nextPhaseIdx, at: new Date().toISOString() },
-        ]),
-      },
+    // 1. 阶段 CAS、确定性线索发放和对应公屏记录同一事务提交。
+    //    LLM/TTS 留在事务外，因此外部服务失败不会留下“阶段已变但线索没发”的半状态。
+    const transitioned = await prisma.$transaction(async (tx) => {
+      const cas = await tx.gameSession.updateMany({
+        where: { id: params.id, currentPhase: loaded.currentPhase, status: GameStatus.IN_PROGRESS },
+        data: {
+          currentPhase: nextPhaseIdx,
+          phaseStartedAt: new Date(),
+          phaseHistory: JSON.stringify([
+            ...((loaded.session.phaseHistory && safeArr(loaded.session.phaseHistory)) || []),
+            { phase: nextPhaseIdx, at: new Date().toISOString() },
+          ]),
+        },
+      });
+      if (cas.count === 0) return false;
+      for (const clue of plannedClues) {
+        await tx.clueRelease.create({
+          data: {
+            sessionId: params.id,
+            clueCardId: clue.id,
+            phase: nextPhaseIdx,
+            releasedBy: "DM",
+            releaseReason: `阶段「${targetPhase.name}」自动发放`,
+          },
+        });
+        await tx.message.create({
+          data: {
+            sessionId: params.id,
+            channelType: ChannelType.DM_BROADCAST,
+            channelKey: PUBLIC_CHANNEL_KEY,
+            senderType: SenderType.DM,
+            senderId: "dm",
+            senderName: "DM",
+            content: `【DM】发放线索卡《${clue.title}》。线索已沉淀到右侧牌堆，可用于举证或质询。`,
+            phase: nextPhaseIdx,
+            metadata: JSON.stringify(buildDmClueReleaseMetadata(clue, `阶段「${targetPhase.name}」自动发放`)),
+          },
+        });
+      }
+      return true;
     });
 
-    if (cas.count === 0) {
+    if (!transitioned) {
       // 已被其他请求推进过，本次直接收尾，不重复宣告/发线索/点名
       send({ type: "ERROR", message: "阶段已推进，无需重复操作。" });
       return;
     }
+
+    const plannedAiCount = getAiCharacters(loaded).length;
+    const progressTotal = Math.max(3, plannedAiCount + 3);
+    send({
+      type: "OPERATION_PROGRESS",
+      operation: "PHASE_TRANSITION",
+      completed: 1,
+      total: progressTotal,
+      message: `已进入「${loaded.phases[nextPhaseIdx]?.name ?? "下一阶段"}」，DM 正在布置场景。`,
+    });
+    // 状态已提交，立即通知前端刷新阶段；不再让玩家等完整轮 AI 生成后才看到变化。
+    send({
+      type: "PHASE_CHANGED",
+      newPhase: nextPhaseIdx,
+      phaseName: loaded.phases[nextPhaseIdx]?.name ?? "",
+      dmAnnouncement: "",
+    });
 
     // reload with new phase index
     const reloaded = await loadSession(params.id);
@@ -124,43 +176,16 @@ export async function POST(
     await streamDMTurn(updated, dmDirective, "PHASE_ANNOUNCE", send, { phase: nextPhaseIdx });
 
     send({
-      type: "PHASE_CHANGED",
-      newPhase: nextPhaseIdx,
-      phaseName: newPhase.name,
-      dmAnnouncement: "",
+      type: "OPERATION_PROGRESS",
+      operation: "PHASE_TRANSITION",
+      completed: 2,
+      total: progressTotal,
+      message: `DM 已完成「${newPhase.name}」开场，角色正在依次进入状态。`,
     });
 
     // 3. 线索发布（若该阶段配置了 RELEASE_CLUE）
-    const clueTriggers = newPhase.dmTriggers.filter((t) => t.type === "RELEASE_CLUE");
-    if (clueTriggers.length > 0) {
-      const clues = await selectCluesForTriggers(updated.script.id, params.id, nextPhaseIdx, clueTriggers);
-      for (const clue of clues) {
-        // 避免重复发布
-        const exists = await prisma.clueRelease.findFirst({
-          where: { sessionId: params.id, clueCardId: clue.id },
-        });
-        if (exists) continue;
-
-        await prisma.clueRelease.create({
-          data: {
-            sessionId: params.id,
-            clueCardId: clue.id,
-            phase: nextPhaseIdx,
-            releasedBy: "DM",
-            releaseReason: `阶段「${newPhase.name}」自动发放`,
-          },
-        });
-        await saveMessage({
-          sessionId: params.id,
-          channelType: ChannelType.DM_BROADCAST,
-          channelKey: PUBLIC_CHANNEL_KEY,
-          senderType: SenderType.DM,
-          senderId: "dm",
-          senderName: "DM",
-          content: `【DM】发放线索卡《${clue.title}》。线索已沉淀到右侧牌堆，可用于举证或质询。`,
-          phase: nextPhaseIdx,
-          metadata: buildDmClueReleaseMetadata(clue, `阶段「${newPhase.name}」自动发放`),
-        });
+    if (plannedClues.length > 0) {
+      for (const clue of plannedClues) {
         send({
           type: "CLUE_RELEASED",
           clueCard: clueCardToDto(clue),
@@ -176,7 +201,8 @@ export async function POST(
           ? "请发表你的最终陈词，立场鲜明、简短有力。"
           : "请做一个简短的角色自我介绍，可隐瞒你的秘密。";
       const ai = getAiCharacters(updated).map((sc) => sc.character);
-      for (const character of ai) {
+      for (let index = 0; index < ai.length; index++) {
+        const character = ai[index];
         await streamCharacterTurn(
           updated,
           character,
@@ -185,6 +211,13 @@ export async function POST(
           send,
           directive
         );
+        send({
+          type: "OPERATION_PROGRESS",
+          operation: "PHASE_TRANSITION",
+          completed: Math.min(progressTotal - 1, index + 3),
+          total: progressTotal,
+          message: `${character.name}已完成发言，${index + 1 < ai.length ? `正在等待${ai[index + 1].name}` : "DM 正在收束本轮"}。`,
+        });
       }
 
       const playerSc = getPlayerCharacter(updated);
@@ -252,6 +285,13 @@ export async function POST(
         data: { status: GameStatus.COMPLETED, completedAt: new Date() },
       });
     }
+    send({
+      type: "OPERATION_PROGRESS",
+      operation: "PHASE_TRANSITION",
+      completed: progressTotal,
+      total: progressTotal,
+      message: `「${newPhase.name}」已准备就绪，轮到你行动。`,
+    });
   });
 }
 

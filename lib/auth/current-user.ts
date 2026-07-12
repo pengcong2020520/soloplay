@@ -1,20 +1,27 @@
 import { cookies } from "next/headers";
 import { prisma } from "@/lib/db/prisma";
-import { LOCAL_USER } from "@/lib/constants";
-import { SESSION_COOKIE, verifySessionToken } from "@/lib/auth/session";
+import {
+  GUEST_COOKIE,
+  SESSION_COOKIE,
+  createGuestToken,
+  guestCookieOptions,
+  verifyGuestToken,
+  verifySessionToken,
+} from "@/lib/auth/session";
 
-/** 运行时确保游客账号存在（local-user，免登录默认） */
-export async function ensureLocalUser(): Promise<string> {
+/** 旧数据兼容入口；新访客不再共享 local-user。 */
+export async function ensureGuestUser(guestId: string): Promise<string> {
+  const userId = `guest-${guestId}`;
   await prisma.user.upsert({
-    where: { id: LOCAL_USER.id },
+    where: { id: userId },
     update: {},
     create: {
-      id: LOCAL_USER.id,
-      email: LOCAL_USER.email,
-      name: LOCAL_USER.name,
+      id: userId,
+      email: `${guestId}@guest.soloplay.local`,
+      name: "游客玩家",
     },
   });
-  return LOCAL_USER.id;
+  return userId;
 }
 
 /**
@@ -22,7 +29,8 @@ export async function ensureLocalUser(): Promise<string> {
  * 吊销在此生效：cookie 里的 tokenVersion 与 DB 中 User.tokenVersion 不一致 → 视为失效。
  */
 async function resolveSessionUser() {
-  const token = cookies().get(SESSION_COOKIE)?.value;
+  const cookieStore = await cookies();
+  const token = cookieStore.get(SESSION_COOKIE)?.value;
   const parsed = verifySessionToken(token);
   if (!parsed) return null;
   const user = await prisma.user.findUnique({
@@ -32,6 +40,19 @@ async function resolveSessionUser() {
   if (!user) return null; // 用户已被删除
   if (user.tokenVersion !== parsed.tv) return null; // 会话已被吊销（登出所有设备）
   return user;
+}
+
+export async function resolveGuestUserId(): Promise<string> {
+  const cookieStore = await cookies();
+  let token = cookieStore.get(GUEST_COOKIE)?.value;
+  let guestId = verifyGuestToken(token);
+  if (!guestId) {
+    token = createGuestToken();
+    guestId = verifyGuestToken(token);
+    if (!guestId) throw new Error("无法创建游客身份");
+    cookieStore.set(GUEST_COOKIE, token, guestCookieOptions());
+  }
+  return ensureGuestUser(guestId);
 }
 
 /**
@@ -44,7 +65,7 @@ async function resolveSessionUser() {
 export async function resolveUserId(): Promise<string> {
   const user = await resolveSessionUser();
   if (user) return user.id;
-  return ensureLocalUser();
+  return resolveGuestUserId();
 }
 
 /**

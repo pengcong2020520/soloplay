@@ -124,7 +124,6 @@ export default function SetupWizard() {
 
   useEffect(() => {
     let alive = true;
-    setLoadingScripts(true);
     fetch("/api/script/builtin")
       .then((r) => r.json())
       .then((d) => {

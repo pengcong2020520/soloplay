@@ -8,10 +8,8 @@ import { ChannelType, PlayerMode } from "@/lib/constants";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-export async function GET(
-  _req: NextRequest,
-  { params }: { params: { id: string } }
-) {
+export async function GET(_req: NextRequest, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const userId = await resolveUserId();
   const loaded = await loadSession(params.id, userId);
   if (!loaded) return NextResponse.json({ error: "未找到会话" }, { status: 404 });

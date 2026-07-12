@@ -10,10 +10,8 @@ export const dynamic = "force-dynamic";
  * 列出玩家可发起的私聊对象（所有 AI 角色），
  * 以及每个私聊频道已有的消息条数（用于 UI 红点/排序）。
  */
-export async function GET(
-  _req: NextRequest,
-  { params }: { params: { id: string } }
-) {
+export async function GET(_req: NextRequest, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const userId = await resolveUserId();
   const loaded = await loadSession(params.id, userId);
   if (!loaded) return NextResponse.json({ error: "未找到会话" }, { status: 404 });

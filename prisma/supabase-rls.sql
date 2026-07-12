@@ -23,6 +23,7 @@ alter table public."SessionCharacter" enable row level security;
 alter table public."Message" enable row level security;
 alter table public."Vote" enable row level security;
 alter table public."ClueRelease" enable row level security;
+alter table public."RateLimitBucket" enable row level security;
 
 drop policy if exists "own user select" on public."User";
 drop policy if exists "own user insert" on public."User";

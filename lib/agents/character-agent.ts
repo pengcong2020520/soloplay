@@ -2,7 +2,6 @@ import { complete, streamComplete, type ChatMessage } from "@/lib/anthropic";
 import { buildCharacterSystemPrompt } from "@/lib/agents/prompts/character";
 import { prisma } from "@/lib/db/prisma";
 import { parseJson } from "@/lib/utils";
-import { PUBLIC_CHANNEL_KEY } from "@/lib/constants";
 import type { ScriptType, PlayerMode } from "@/lib/constants";
 import type { LoadedSession } from "@/lib/game/session";
 import { getCurrentPhase } from "@/lib/game/session";
@@ -92,7 +91,7 @@ export async function* streamCharacterReply(
 
   yield* streamComplete(
     { system, messages, maxTokens: 600, temperature: 0.85 },
-    () => mockCharacterReply(input.character, input.directive, input.channelKey === PUBLIC_CHANNEL_KEY)
+    () => mockCharacterReply(input.character, input.directive)
   );
 }
 
@@ -101,7 +100,7 @@ export async function completeCharacterReply(input: CharacterSpeakInput): Promis
   const { system, messages } = await buildCharacterCompletionInput(input);
   return complete(
     { system, messages, maxTokens: 420, temperature: 0.75 },
-    () => mockCharacterReply(input.character, input.directive, input.channelKey === PUBLIC_CHANNEL_KEY)
+    () => mockCharacterReply(input.character, input.directive)
   );
 }
 
@@ -143,8 +142,7 @@ async function buildCharacterCompletionInput(input: CharacterSpeakInput) {
 /** 无密钥时的角色发言兜底 */
 function mockCharacterReply(
   character: Character,
-  directive: string | undefined,
-  isPublic: boolean
+  directive: string | undefined
 ): string {
   const secrets = parseJson<string>(character.secrets, character.secrets as any);
   const firstSecretHint = String(character.secrets).split(/[；;\n]/)[0]?.slice(0, 0); // 不泄露秘密
