@@ -7,11 +7,9 @@ import {
   saveMessage,
   streamCharacterTurn,
   streamDMTurn,
-  runPublicGroupDiscussion,
 } from "@/lib/game/turn";
 import {
   getSequentialPlayerPrompt,
-  isFreeDiscussionPhase,
   isSequentialCharacterPhase,
 } from "@/lib/game/phase-flow";
 import { refreshPhaseSummaries } from "@/lib/agents/summarizer";
@@ -270,13 +268,8 @@ export async function POST(_req: NextRequest, props: { params: Promise<{ id: str
       await triggerCharToCharGossip(updated, send);
     }
 
-    // 4.6 进入「自由交流/讨论」类阶段时，先让 AI 角色在公共频道自发聊起来，
-    //     避免该阶段一上来冷场、只能等玩家一问一答。玩家可随时插话。
-    if (
-      isFreeDiscussionPhase(newPhase)
-    ) {
-      await runPublicGroupDiscussion(updated, send, { turns: 2 });
-    }
+    // 自动讨论由客户端在前台阶段事务完成后以可抢占后台请求触发。
+    // 不在 next-phase 内同步生成角色发言，否则玩家会被整个首轮讨论锁在前台 busy 后面。
 
     // 5. 若进入复盘阶段，标记完成
     if (newPhase.name.includes("复盘") || newPhase.name.includes("揭秘")) {
