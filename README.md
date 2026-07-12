@@ -132,6 +132,8 @@ TTS 现在默认全局自动朗读新消息：DM、NPC 公共发言、私聊回�
 AUTH_SECRET=<随机长字符串>
 ```
 
+Vercel 的 Production 与 Preview 都会执行生产构建，因此两个环境都必须配置至少 32 字符的 `AUTH_SECRET`；建议分别使用独立随机值，避免 Preview 构建因安全门禁失败，也避免跨环境复用会话签名。
+
 ### Vercel / Supabase Postgres 部署
 
 项目保留两份 Prisma schema：
