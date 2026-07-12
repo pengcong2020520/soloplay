@@ -8,6 +8,8 @@ export interface TtsPlaybackProfile {
   gender?: string | null;
   occupation?: string | null;
   publicProfile?: string | null;
+  phase?: number;
+  source?: "DM" | "AUTO_DISCUSSION" | "PLAYER_RESPONSE" | "MANUAL";
 }
 
 export interface TtsPlaybackCallbacks {
@@ -30,6 +32,7 @@ interface QueueItem {
   preparedUrl?: string;
   preparePromise?: Promise<string>;
   revealed: boolean;
+  settled: boolean;
   resolve: () => void;
 }
 
@@ -45,6 +48,10 @@ let blocked = false;
 let playing = false;
 let audioEl: HTMLAudioElement | null = null;
 let queue: QueueItem[] = [];
+let currentItem: QueueItem | null = null;
+let currentUrl: string | null = null;
+let currentEndWaiter: (() => void) | null = null;
+let playbackGeneration = 0;
 let itemCounter = 0;
 const listeners = new Set<(state: TtsPlaybackState) => void>();
 
@@ -59,8 +66,7 @@ function getAudioElement() {
 export function setTtsPlaybackEnabled(next: boolean) {
   enabled = next;
   if (!next) {
-    revealQueuedWithoutAudio();
-    stopCurrentAudio();
+    interruptPlayback();
     notifyListeners();
     return;
   }
@@ -106,6 +112,7 @@ export function queueTtsPlayback(
         onFinish: last ? callbacks?.onFinish : undefined,
       },
       revealed: false,
+      settled: false,
       resolve: last ? resolve : () => {},
     });
   });
@@ -114,7 +121,8 @@ export function queueTtsPlayback(
   if (queue.length > 64) {
     const dropped = queue.splice(0, queue.length - 64);
     for (const item of dropped) {
-      revealWithoutAudio(item);
+      settleItem(item, { skip: true });
+      releaseItemUrl(item);
     }
   }
 
@@ -139,6 +147,10 @@ export async function unlockTtsPlayback() {
     void playNext();
     return true;
   } catch (err) {
+    if ((err as Error).name === "AbortError") {
+      blocked = false;
+      return false;
+    }
     blocked = true;
     console.warn("[tts] unlock failed", err);
     return false;
@@ -146,8 +158,7 @@ export async function unlockTtsPlayback() {
 }
 
 export async function speakTtsNow(profile: TtsPlaybackProfile) {
-  revealQueuedWithoutAudio();
-  stopCurrentAudio();
+  interruptPlayback();
   const done = queueTtsPlayback(profile);
   await unlockTtsPlayback();
   void playNext();
@@ -155,8 +166,22 @@ export async function speakTtsNow(profile: TtsPlaybackProfile) {
 }
 
 export function stopTtsPlayback() {
-  revealQueuedWithoutAudio();
-  stopCurrentAudio();
+  interruptPlayback();
+  notifyListeners();
+}
+
+/**
+ * 玩家明确发言时，语音必须立即让路。已经展示的文字不会被删除；当前项和
+ * 排队项都会完整结算 callbacks/promise，避免角色永久停在 SPEAKING 状态。
+ */
+export function interruptTtsForPlayerTurn() {
+  interruptPlayback();
+  notifyListeners();
+}
+
+/** 阶段切换时不让旧阶段语音跨阶段阻塞新阶段。 */
+export function clearTtsPlaybackForPhaseBoundary() {
+  interruptPlayback();
   notifyListeners();
 }
 
@@ -173,40 +198,51 @@ async function playNext() {
   const item = queue.shift();
   if (!item) return;
 
+  const generation = ++playbackGeneration;
+  currentItem = item;
   playing = true;
   notifyListeners();
-  let url: string | null = null;
   try {
     if (blocked) {
-      revealWithoutAudio(item);
+      settleItem(item, { skip: true });
       return;
     }
 
     if (!unlocked) {
       const ok = await unlockTtsPlayback();
       if (!ok) {
-        revealWithoutAudio(item);
+        settleItem(item, { skip: true });
         return;
       }
     }
 
-    url = await ensureAudio(item);
+    const url = await ensureAudio(item);
+    if (generation !== playbackGeneration || currentItem !== item || item.settled) {
+      releaseItemUrl(item);
+      return;
+    }
+    currentUrl = url;
     const audio = getAudioElement();
     audio.src = url;
     audio.muted = false;
     revealItem(item);
     await audio.play();
     await waitForAudioToEnd(audio);
-    item.callbacks?.onFinish?.();
-    item.resolve();
+    if (generation === playbackGeneration && currentItem === item) {
+      settleItem(item);
+    }
   } catch (err) {
+    if (generation !== playbackGeneration || item.settled) return;
     if ((err as Error).name === "NotAllowedError") {
       blocked = true;
     }
     console.warn("[tts] playback failed", err);
-    revealWithoutAudio(item, err);
+    settleItem(item, { error: err, skip: true });
   } finally {
-    if (url) URL.revokeObjectURL(url);
+    if (generation !== playbackGeneration) return;
+    releaseItemUrl(item);
+    currentItem = null;
+    currentUrl = null;
     playing = false;
     notifyListeners();
     void prefetchUpcoming();
@@ -264,8 +300,10 @@ function waitForAudioToEnd(audio: HTMLAudioElement) {
       if (timeout !== null) window.clearTimeout(timeout);
       audio.onended = null;
       audio.onerror = null;
+      if (currentEndWaiter === done) currentEndWaiter = null;
       resolve();
     };
+    currentEndWaiter = done;
     audio.onended = done;
     audio.onerror = done;
     timeout = window.setTimeout(done, PLAYBACK_TIMEOUT_MS);
@@ -278,39 +316,65 @@ function revealItem(item: QueueItem) {
   item.callbacks?.onStart?.();
 }
 
-function revealWithoutAudio(item: QueueItem, err?: unknown) {
+function settleItem(item: QueueItem, opts: { error?: unknown; skip?: boolean } = {}) {
+  if (item.settled) return;
+  item.settled = true;
   revealItem(item);
-  if (err) item.callbacks?.onError?.(err);
-  item.callbacks?.onSkip?.();
+  if (opts.error) item.callbacks?.onError?.(opts.error);
+  if (opts.skip) item.callbacks?.onSkip?.();
   item.callbacks?.onFinish?.();
   item.resolve();
-  if (item.preparedUrl) URL.revokeObjectURL(item.preparedUrl);
 }
 
 function revealQueuedWithoutAudio() {
   const pending = queue;
   queue = [];
   for (const item of pending) {
-    revealWithoutAudio(item);
+    settleItem(item, { skip: true });
+    releaseItemUrl(item);
   }
   notifyListeners();
 }
 
-function stopCurrentAudio() {
-  blocked = false;
+function interruptPlayback() {
+  playbackGeneration += 1;
+  stopCurrentAudioElement();
+  if (currentItem) {
+    settleItem(currentItem, { skip: true });
+    releaseItemUrl(currentItem);
+  }
+  currentItem = null;
+  currentUrl = null;
   playing = false;
+  revealQueuedWithoutAudio();
+}
+
+function stopCurrentAudioElement() {
+  blocked = false;
+  currentEndWaiter?.();
+  currentEndWaiter = null;
   if (audioEl) {
+    audioEl.onended = null;
+    audioEl.onerror = null;
     audioEl.pause();
     audioEl.removeAttribute("src");
     audioEl.load();
   }
 }
 
+function releaseItemUrl(item: QueueItem) {
+  const url = item.preparedUrl;
+  if (!url) return;
+  URL.revokeObjectURL(url);
+  if (currentUrl === url) currentUrl = null;
+  item.preparedUrl = undefined;
+}
+
 function getPlaybackState(): TtsPlaybackState {
   return {
     pendingCount: queue.length,
     playing,
-    active: playing || queue.length > 0,
+    active: playing || currentItem !== null || queue.length > 0,
   };
 }
 
@@ -321,7 +385,7 @@ function notifyListeners() {
   }
 }
 
-function splitTtsText(text: string, maxChars: number) {
+export function splitTtsText(text: string, maxChars: number) {
   const cleaned = text.replace(/\s+/g, " ").trim();
   if (cleaned.length <= maxChars) return [cleaned];
 

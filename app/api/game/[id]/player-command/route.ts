@@ -172,6 +172,7 @@ export async function POST(req: NextRequest, props: { params: Promise<{ id: stri
         break;
       }
       case PlayerCommand.GROUP_DISCUSS: {
+        const discussionStartedAt = new Date();
         if (!phase.permissions.publicChat) {
           send({ type: "ERROR", message: "当前阶段尚未开放公共讨论。" });
           return;
@@ -187,7 +188,11 @@ export async function POST(req: NextRequest, props: { params: Promise<{ id: stri
         });
         await emitPhaseAssessment(loaded, send);
         // 让在场 AI 角色在公共频道彼此你来我往地讨论一轮（玩家围观，可随时插话）
-        await runPublicGroupDiscussion(loaded, send, { turns: 3 });
+        await runPublicGroupDiscussion(loaded, send, {
+          turns: 2,
+          startedAt: discussionStartedAt,
+          yieldToNewPlayerMessage: true,
+        });
         await maybeAutoAdvancePhase(loaded, send, {
           source: cmdParams.auto ? "AUTO_DISCUSSION" : "MANUAL_DISCUSSION",
         });

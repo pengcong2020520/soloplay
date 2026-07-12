@@ -8,19 +8,34 @@ export function sseResponse(
   producer: (send: (event: GameEvent) => void) => Promise<void>
 ): Response {
   const encoder = new TextEncoder();
+  let active = true;
 
   const stream = new ReadableStream({
     async start(controller) {
       const send = (event: GameEvent) => {
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+        if (!active) return;
+        try {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+        } catch {
+          active = false;
+        }
       };
       try {
         await producer(send);
       } catch (err) {
         send({ type: "ERROR", message: (err as Error)?.message ?? "internal error" });
       } finally {
-        controller.close();
+        if (active) {
+          try {
+            controller.close();
+          } catch {
+            active = false;
+          }
+        }
       }
+    },
+    cancel() {
+      active = false;
     },
   });
 

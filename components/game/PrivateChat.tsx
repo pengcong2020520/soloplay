@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { MessageBubble } from "@/components/game/MessageBubble";
 import {
+  interruptTtsForPlayerTurn,
   queueTtsPlayback,
   unlockTtsPlayback,
   type TtsPlaybackProfile,
@@ -89,7 +90,8 @@ export function PrivateChat({
   async function send() {
     const content = input.trim();
     if (!content || !active || busy) return;
-    void unlockTtsPlayback();
+    interruptTtsForPlayerTurn();
+    if (ttsEnabled) void unlockTtsPlayback();
     setInput("");
     setBusy(true);
     const channelKey = getPrivateChannelKey("player", active.characterId);
@@ -181,8 +183,7 @@ export function PrivateChat({
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } }}
-            placeholder={`私下对 ${active.characterName} 说…`}
-            disabled={busy}
+            placeholder={busy ? `${active.characterName} 正在回应，你仍可准备下一句…` : `私下对 ${active.characterName} 说…`}
             className="max-h-28 resize-none"
             rows={2}
           />

@@ -21,12 +21,14 @@ import {
 } from "@/components/game/DmHostPanel";
 import {
   queueTtsPlayback,
+  clearTtsPlaybackForPhaseBoundary,
+  interruptTtsForPlayerTurn,
   setTtsPlaybackEnabled,
   subscribeTtsPlaybackState,
   unlockTtsPlayback,
   type TtsPlaybackProfile,
 } from "@/components/game/tts-playback";
-import { postSse } from "@/lib/client/sse-client";
+import { isControlledAbortError, postSse } from "@/lib/client/sse-client";
 import { ScriptTypeLabel, PlayerModeLabel, DifficultyLabel } from "@/lib/constants";
 import { getScriptTheme, scriptThemeStyle } from "@/lib/script-themes";
 import { cn } from "@/lib/utils";
@@ -135,6 +137,8 @@ type PendingPlayerMessage = {
   source: "text" | "asr";
 };
 
+type GameBootstrapStage = "IDENTITY" | "SESSION" | "CASE_FILE" | "DM_READY" | "READY" | "ERROR";
+
 export default function GameClient({ sessionId }: { sessionId: string }) {
   const router = useRouter();
   const [state, setState] = useState<GameState | null>(null);
@@ -143,7 +147,11 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [playerSending, setPlayerSending] = useState(false);
-  const [pendingPlayerMessage, setPendingPlayerMessage] = useState<PendingPlayerMessage | null>(null);
+  const [backgroundDiscussion, setBackgroundDiscussion] = useState<"IDLE" | "RUNNING" | "YIELDING">("IDLE");
+  const [bootstrapStage, setBootstrapStage] = useState<GameBootstrapStage>("IDENTITY");
+  const [bootstrapError, setBootstrapError] = useState<string | null>(null);
+  const [bootstrapSlow, setBootstrapSlow] = useState(false);
+  const [bootstrapAttempt, setBootstrapAttempt] = useState(0);
   const [tab, setTab] = useState<Tab>("chat");
   const [voteResult, setVoteResult] = useState<any>(null);
   const [detectiveSummary, setDetectiveSummary] = useState<string | null>(null);
@@ -175,6 +183,7 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const nowRef = useRef<number>(0);
   const autoDiscussionTimerRef = useRef<number | null>(null);
+  const backgroundDiscussionControllerRef = useRef<AbortController | null>(null);
   const lastAutoDiscussionAtRef = useRef<number>(0);
   const scriptTheme = useMemo(
     () => getScriptTheme(state?.scriptType, state?.scriptTitle),
@@ -195,21 +204,34 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
     });
   }, []);
 
-  const refreshState = useCallback(async () => {
+  useEffect(() => {
+    return () => {
+      backgroundDiscussionControllerRef.current?.abort();
+      clearTtsPlaybackForPhaseBoundary();
+    };
+  }, []);
+
+  const refreshState = useCallback(async (strict = false) => {
     const res = await fetch(`/api/game/${sessionId}/state`);
-    if (res.ok) setState(await res.json());
+    if (!res.ok) {
+      if (strict) throw new Error(`读取游戏状态失败（${res.status}）`);
+      return;
+    }
+    setState(await res.json());
   }, [sessionId]);
 
-  const refreshMessages = useCallback(async () => {
+  const refreshMessages = useCallback(async (strict = false) => {
     const res = await fetch(`/api/game/${sessionId}/messages?channelKey=public`);
-    if (res.ok) {
-      const nextMessages = (await res.json()).messages as MessageDTO[];
-      const latestDm = [...nextMessages].reverse().find((m) => m.senderType === "DM");
-      if (latestDm) {
-        setDmPanel(buildDmPanel(latestDm.id, latestDm.content, latestDm.phase));
-      }
-      setMessages(nextMessages.map(toChatDisplayMessage));
+    if (!res.ok) {
+      if (strict) throw new Error(`读取案卷消息失败（${res.status}）`);
+      return;
     }
+    const nextMessages = (await res.json()).messages as MessageDTO[];
+    const latestDm = [...nextMessages].reverse().find((m) => m.senderType === "DM");
+    if (latestDm) {
+      setDmPanel(buildDmPanel(latestDm.id, latestDm.content, latestDm.phase));
+    }
+    setMessages(nextMessages.map(toChatDisplayMessage));
   }, [sessionId]);
 
   const fetchDetectiveSummary = useCallback(async () => {
@@ -260,8 +282,10 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
         return;
       }
 
+      // 文字是主信息层：模型生成完成后立即展示，绝不等待 TTS 生成或播放。
+      appendDisplayMessage(message);
+
       if (!ttsEnabled) {
-        appendDisplayMessage(message);
         setRuntimeStatus(
           message.senderType === "DM" ? "dm" : message.senderId,
           message.senderType === "DM" ? "LISTENING" : "RESPONDED",
@@ -274,7 +298,6 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
         buildTtsProfile(message, state, speechText),
         {
           onStart: () => {
-            appendDisplayMessage(message);
             setRuntimeStatus(
               message.senderType === "DM" ? "dm" : message.senderId,
               "SPEAKING",
@@ -288,35 +311,60 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
               message.senderType === "DM" ? "继续监听公共讨论" : "本轮已回应"
             );
           },
-          onError: () => appendDisplayMessage(message),
-          onSkip: () => appendDisplayMessage(message),
+          onError: () => {
+            setRuntimeStatus(
+              message.senderType === "DM" ? "dm" : message.senderId,
+              message.senderType === "DM" ? "LISTENING" : "RESPONDED",
+              "语音不可用，已切换为文字"
+            );
+          },
         }
       );
     },
     [appendDisplayMessage, setRuntimeStatus, state, ttsEnabled]
   );
 
-  // 初始化：确保开始（或从暂停恢复）+ 拉状态与消息
-  // 用 ref 守卫，保证 React 18 严格模式下 effect 双触发时只初始化一次（避免并发 start）。
-  const initedRef = useRef(false);
+  // 初始化：确保开始（或从暂停恢复）+ 拉状态与消息，并把等待过程解释给玩家。
+  const bootstrapRunRef = useRef(-1);
   useEffect(() => {
-    if (initedRef.current) return;
-    initedRef.current = true;
+    if (bootstrapRunRef.current === bootstrapAttempt) return;
+    bootstrapRunRef.current = bootstrapAttempt;
+    setBootstrapError(null);
+    setBootstrapSlow(false);
+    setBootstrapStage("IDENTITY");
+    const slowTimer = window.setTimeout(() => setBootstrapSlow(true), 12_000);
     (async () => {
-      const s = await fetch(`/api/game/${sessionId}/state`).then((r) => r.json());
-      if (s.status === "SETUP") {
-        await fetch(`/api/game/${sessionId}/start`, { method: "POST" });
-      } else if (s.status === "PAUSED") {
-        await fetch(`/api/game/${sessionId}/player-command`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ command: "RESUME" }),
-        });
+      try {
+        setBootstrapStage("SESSION");
+        const stateRes = await fetch(`/api/game/${sessionId}/state`);
+        if (!stateRes.ok) throw new Error(`无法恢复这局游戏（${stateRes.status}）`);
+        const session = await stateRes.json();
+        if (session.status === "SETUP") {
+          setBootstrapStage("DM_READY");
+          const startRes = await fetch(`/api/game/${sessionId}/start`, { method: "POST" });
+          if (!startRes.ok) throw new Error(`DM 初始化失败（${startRes.status}）`);
+        } else if (session.status === "PAUSED") {
+          setBootstrapStage("DM_READY");
+          const resumeRes = await fetch(`/api/game/${sessionId}/player-command`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ command: "RESUME" }),
+          });
+          if (!resumeRes.ok) throw new Error(`恢复暂停游戏失败（${resumeRes.status}）`);
+          await resumeRes.text();
+        }
+        setBootstrapStage("CASE_FILE");
+        await Promise.all([refreshState(true), refreshMessages(true)]);
+        setBootstrapStage("READY");
+      } catch (error) {
+        setBootstrapStage("ERROR");
+        setBootstrapError((error as Error).message || "进入游戏失败");
+      } finally {
+        window.clearTimeout(slowTimer);
       }
-      await refreshState();
-      await refreshMessages();
     })();
-  }, [sessionId, refreshState, refreshMessages]);
+    return () => window.clearTimeout(slowTimer);
+  }, [sessionId, refreshState, refreshMessages, bootstrapAttempt]);
 
   // 自动滚动到底
   useEffect(() => {
@@ -333,6 +381,7 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
     setGraceLeft(null);
     setAutoAdvancePaused(false);
     setPendingAutoAdvance(false);
+    clearTtsPlaybackForPhaseBoundary();
     setPhaseAssessment(null);
     setAgentStatuses((prev) => {
       const next: Record<string, AgentStatusState> = {
@@ -346,36 +395,11 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
   }, [state?.currentPhase]);
 
   useEffect(() => {
-    if (!pendingAutoAdvance || busy || speechActive) return;
+    if (!pendingAutoAdvance || busy || backgroundDiscussion === "RUNNING") return;
     setPendingAutoAdvance(false);
     void advancePhase(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingAutoAdvance, busy, speechActive]);
-
-  useEffect(() => {
-    if (
-      !pendingPlayerMessage ||
-      playerSending ||
-      busy ||
-      speechActive ||
-      !state?.phase.permissions.publicChat ||
-      state.status === "COMPLETED"
-    ) {
-      return;
-    }
-
-    const nextMessage = pendingPlayerMessage;
-    setPendingPlayerMessage(null);
-    void submitPlayerMessage(nextMessage);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    pendingPlayerMessage,
-    playerSending,
-    busy,
-    speechActive,
-    state?.phase.permissions.publicChat,
-    state?.status,
-  ]);
+  }, [pendingAutoAdvance, busy, backgroundDiscussion]);
 
   useEffect(() => {
     if (autoDiscussionTimerRef.current !== null) {
@@ -387,9 +411,10 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
       !state ||
       !autoDiscussionEnabled ||
       busy ||
+      backgroundDiscussion !== "IDLE" ||
       speechActive ||
       input.trim() ||
-      pendingPlayerMessage ||
+      playerSending ||
       recording ||
       transcribing
     ) {
@@ -415,7 +440,7 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
     autoDiscussionTimerRef.current = window.setTimeout(() => {
       autoDiscussionTimerRef.current = null;
       lastAutoDiscussionAtRef.current = Date.now();
-      void sendCommand("GROUP_DISCUSS", { auto: true });
+      void runBackgroundDiscussion(true);
     }, delay);
 
     return () => {
@@ -433,9 +458,10 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
     state?.characters,
     autoDiscussionEnabled,
     busy,
+    backgroundDiscussion,
     speechActive,
     input,
-    pendingPlayerMessage,
+    playerSending,
     recording,
     transcribing,
     phaseAssessment?.status,
@@ -643,44 +669,48 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
 
   function queueOrSubmitPlayerMessage(content: string, source: PendingPlayerMessage["source"] = "text") {
     const trimmed = content.trim();
-    if (!trimmed || !canChat || completed || playerSending || pendingPlayerMessage) return;
+    if (!trimmed || !canChat || completed || playerSending || busy) return;
     pauseAutoDiscussionForPlayer();
-    void unlockTtsPlayback();
+    yieldBackgroundDiscussionForPlayerTurn();
+    interruptTtsForPlayerTurn();
+    if (ttsEnabled) void unlockTtsPlayback();
     const message = createPendingPlayerMessage(trimmed, source);
-
-    if (busy || speechActive) {
-      setPendingPlayerMessage(message);
-      return;
-    }
-
     void submitPlayerMessage(message);
   }
 
   async function submitPlayerMessage(message: PendingPlayerMessage) {
     const content = message.content.trim();
     if (!content || !canChat || completed || playerSending) return;
-    const wasBusy = busy;
     pauseAutoDiscussionForPlayer();
-    void unlockTtsPlayback();
+    if (ttsEnabled) void unlockTtsPlayback();
     setInput("");
     setPlayerSending(true);
-    setBusy(true);
     try {
       await postSse(
         `/api/game/${sessionId}/message`,
         { channelType: "PUBLIC", channelKey: "public", content },
         handleEvent
       );
+      // 后台讨论被客户端抢占后，服务端可能仍安全收口当前角色；以数据库顺序
+      // 重新对齐一次，避免该条消息只在刷新页面后才出现。
+      await refreshMessages();
+    } catch (error) {
+      if (!isControlledAbortError(error)) {
+        setMessages((prev) => [
+          ...prev,
+          buildClientSystemMessage(`发送失败：${(error as Error).message}。内容已放回输入框，可重试。`, state?.currentPhase ?? 0),
+        ]);
+        setInput((draft) => draft.trim() ? `${content}\n${draft}` : content);
+      }
     } finally {
       setPlayerSending(false);
-      if (!wasBusy) setBusy(false);
       setStreamingMsg(null);
     }
   }
 
   async function sendMessage() {
     const content = input.trim();
-    if (!content || pendingPlayerMessage) return;
+    if (!content || busy) return;
     setInput("");
     queueOrSubmitPlayerMessage(content, "text");
   }
@@ -793,7 +823,9 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
 
   async function advancePhase(force = false) {
     if (busy && !force) return;
-    void unlockTtsPlayback();
+    yieldBackgroundDiscussionForPlayerTurn();
+    clearTtsPlaybackForPhaseBoundary();
+    if (ttsEnabled) void unlockTtsPlayback();
     setBusy(true);
     try {
       await postSse(`/api/game/${sessionId}/next-phase`, {}, handleEvent);
@@ -805,8 +837,14 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
   }
 
   async function sendCommand(command: string, params?: any) {
+    if (command === "GROUP_DISCUSS") {
+      await runBackgroundDiscussion(Boolean(params?.auto));
+      return;
+    }
     if (busy) return;
-    void unlockTtsPlayback();
+    yieldBackgroundDiscussionForPlayerTurn();
+    interruptTtsForPlayerTurn();
+    if (ttsEnabled) void unlockTtsPlayback();
     setBusy(true);
     try {
       await postSse(`/api/game/${sessionId}/player-command`, { command, params }, handleEvent);
@@ -842,8 +880,10 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
   }
 
   async function playClueToPublic(clue: ClueDeckItem) {
-    if (!canChat || completed || busy || speechActive) return;
-    void unlockTtsPlayback();
+    if (!canChat || completed || busy) return;
+    yieldBackgroundDiscussionForPlayerTurn();
+    interruptTtsForPlayerTurn();
+    if (ttsEnabled) void unlockTtsPlayback();
     setBusy(true);
     try {
       await postSse(
@@ -862,8 +902,10 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
   }
 
   async function questionClueTarget(clue: ClueDeckItem, targetCharacterId: string, question: string) {
-    if (!canChat || completed || busy || speechActive) return;
-    void unlockTtsPlayback();
+    if (!canChat || completed || busy) return;
+    yieldBackgroundDiscussionForPlayerTurn();
+    interruptTtsForPlayerTurn();
+    if (ttsEnabled) void unlockTtsPlayback();
     setBusy(true);
     try {
       await postSse(
@@ -908,9 +950,49 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
     }
   }
 
+  function yieldBackgroundDiscussionForPlayerTurn() {
+    const controller = backgroundDiscussionControllerRef.current;
+    if (!controller) return;
+    setBackgroundDiscussion("YIELDING");
+    setRuntimeStatus("dm", "WAITING_PLAYER", "已暂停自动讨论，等待你的发言");
+    controller.abort();
+  }
+
+  async function runBackgroundDiscussion(auto: boolean) {
+    if (busy || playerSending || backgroundDiscussion !== "IDLE") return;
+    const controller = new AbortController();
+    backgroundDiscussionControllerRef.current = controller;
+    setBackgroundDiscussion("RUNNING");
+    setRuntimeStatus("dm", "LISTENING", "角色正在自由讨论；你可以随时抢话");
+    try {
+      await postSse(
+        `/api/game/${sessionId}/player-command`,
+        { command: "GROUP_DISCUSS", params: { auto } },
+        handleEvent,
+        { signal: controller.signal }
+      );
+      await refreshState();
+    } catch (error) {
+      if (!isControlledAbortError(error)) {
+        setMessages((prev) => [
+          ...prev,
+          buildClientSystemMessage(`自动讨论暂时中断：${(error as Error).message}`, state?.currentPhase ?? 0),
+        ]);
+      }
+    } finally {
+      if (backgroundDiscussionControllerRef.current === controller) {
+        backgroundDiscussionControllerRef.current = null;
+        setBackgroundDiscussion("IDLE");
+        setRuntimeStatus("dm", "LISTENING", "持续监听公共讨论");
+      }
+    }
+  }
+
   async function submitVote(targetId: string) {
     if (busy) return;
-    void unlockTtsPlayback();
+    yieldBackgroundDiscussionForPlayerTurn();
+    interruptTtsForPlayerTurn();
+    if (ttsEnabled) void unlockTtsPlayback();
     setBusy(true);
     try {
       const res = await fetch(`/api/game/${sessionId}/vote`, {
@@ -928,8 +1010,29 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
 
   if (!state) {
     return (
-      <div className="case-page flex h-screen items-center justify-center text-muted-foreground">
-        <Loader2 className="mr-2 h-5 w-5 animate-spin" /> 正在进入雾港…
+      <div className="case-page flex h-screen items-center justify-center p-5 text-muted-foreground">
+        <div className="case-panel w-full max-w-md rounded-xl p-6 text-center">
+          {bootstrapStage !== "ERROR" && <Loader2 className="mx-auto mb-3 h-6 w-6 animate-spin text-primary" />}
+          <div className="font-medium text-foreground">{bootstrapStageLabel(bootstrapStage)}</div>
+          <p className="mt-2 text-sm">
+            {bootstrapError ?? (bootstrapSlow ? "这次准备时间比平时更长，你可以继续等待或重新连接。" : "正在为你恢复完整案卷，不会重复创建对局。")}
+          </p>
+          {(bootstrapSlow || bootstrapStage === "ERROR") && (
+            <div className="mt-5 flex justify-center gap-2">
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={() => {
+                  setState(null);
+                  setBootstrapAttempt((value) => value + 1);
+                }}
+              >
+                <RefreshCw className="h-4 w-4" /> 重试连接
+              </Button>
+              <Button type="button" variant="outline" onClick={() => router.push("/")}>返回大厅</Button>
+            </div>
+          )}
+        </div>
       </div>
     );
   }
@@ -946,7 +1049,7 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
   const composerLocked = !canChat || completed;
   const releasedClues = state.releasedClues as ClueDeckItem[];
   const phaseActionDisabled =
-    busy || speechActive || playerSending || Boolean(pendingPlayerMessage) || recording || transcribing;
+    busy || playerSending || recording || transcribing;
   const questionTargets = state.characters
     .filter((c) => c.assignedTo === "AI")
     .map((c) => ({ id: c.id, name: c.name, occupation: c.occupation }));
@@ -1069,7 +1172,7 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
           </div>
           {!completed && (
             <StageControlPanel
-              busy={busy || speechActive}
+              busy={busy}
               canRequestHint={Boolean(pace?.canRequestHint)}
               canRequestRecap={Boolean(pace?.canRequestRecap)}
               canSkipPhase={Boolean(pace?.canSkipPhase) && !sequentialDisplayPhase}
@@ -1100,7 +1203,7 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
                   variant="outline"
                   size="sm"
                   className="w-full justify-start"
-                  disabled={busy || speechActive}
+                  disabled={busy}
                   onClick={() => sendCommand("FOCUS_CHARACTER", { characterName: c.name })}
                 >
                   <SmallAvatar src={c.avatarUrl} name={c.name} />
@@ -1148,7 +1251,7 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
                 ))}
                 {isReadingPhase && !completed && (
                   <ReadingStartCard
-                    disabled={busy || speechActive}
+                    disabled={busy}
                     onStart={() => advancePhase()}
                   />
                 )}
@@ -1182,7 +1285,7 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
                     <Button
                       variant="outline"
                       size="sm"
-                      disabled={busy || speechActive}
+                      disabled={busy || backgroundDiscussion === "RUNNING"}
                       onClick={() => sendCommand("GROUP_DISCUSS")}
                       title="立即让在场角色接着讨论一轮"
                     >
@@ -1219,10 +1322,12 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
                       completed
                         ? "游戏已结束"
                         : canChat
-                        ? pendingPlayerMessage
-                          ? "上一条发言正在排队等待…"
-                          : speechActive || busy
-                          ? "可以先发言，系统会等上一位说完再发送…"
+                        ? playerSending
+                          ? "正在发送，仍可准备下一条草稿…"
+                          : backgroundDiscussion === "RUNNING"
+                          ? "角色讨论中，发送即可立即抢话…"
+                          : busy
+                          ? "前台操作处理中，仍可准备发言…"
                           : "在公共频道发言…（Enter 发送，Shift+Enter 换行）"
                         : `当前阶段「${state.phase.name}」尚未开放发言`
                     }
@@ -1234,7 +1339,7 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
                     type="button"
                     variant={recording ? "destructive" : "outline"}
                     onClick={recording ? stopVoiceInput : startVoiceInput}
-                    disabled={composerLocked || transcribing || Boolean(pendingPlayerMessage) || playerSending}
+                    disabled={composerLocked || transcribing || playerSending}
                     size="icon"
                     className="h-[60px] w-12"
                     title={recording ? "停止录音并发送" : "语音输入"}
@@ -1247,7 +1352,7 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
                       <Mic className="h-4 w-4" />
                     )}
                   </Button>
-                  <Button onClick={sendMessage} disabled={composerLocked || playerSending || Boolean(pendingPlayerMessage) || !input.trim()} size="icon" className="h-[60px] w-12">
+                  <Button onClick={sendMessage} disabled={composerLocked || playerSending || busy || !input.trim()} size="icon" className="h-[60px] w-12">
                     {playerSending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
                   </Button>
                 </div>
@@ -1256,30 +1361,15 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
                     {recording ? "正在录音，点击停止后会用 Step ASR 转成文字并发送。" : "正在调用 Step ASR 识别语音…"}
                   </p>
                 )}
-                {pendingPlayerMessage && (
-                  <div className="mt-2 flex items-center justify-between gap-3 rounded-md border border-primary/25 bg-primary/10 px-3 py-2 text-xs text-foreground">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" />
-                      <span className="shrink-0 font-medium">等待上一位发言结束</span>
-                      <span className="min-w-0 truncate text-muted-foreground">{pendingPlayerMessage.content}</span>
-                    </div>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      className="h-7 shrink-0 px-2 text-xs"
-                      onClick={() => setPendingPlayerMessage(null)}
-                    >
-                      取消
-                    </Button>
-                  </div>
+                {backgroundDiscussion === "YIELDING" && (
+                  <p className="mt-2 text-[11px] text-primary">已暂停自动讨论，正在把舞台交给你。</p>
                 )}
               </div>
               <PlayerHand
                 playerCharacter={state.playerCharacter}
                 publicStory={state.publicStory}
                 clues={releasedClues}
-                busy={busy || speechActive}
+                busy={busy}
                 canChat={canChat && !completed}
                 onOpenScript={openScriptReader}
                 onPlayClue={playClueToPublic}
@@ -1462,7 +1552,7 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
                         <Button
                           size="sm"
                           variant="outline"
-                          disabled={!canChat || completed || busy || speechActive}
+                          disabled={!canChat || completed || busy}
                           onClick={() => playClueToPublic(c)}
                         >
                           <Send className="h-3.5 w-3.5" />
@@ -1529,6 +1619,37 @@ export default function GameClient({ sessionId }: { sessionId: string }) {
       />
     </div>
   );
+}
+
+function bootstrapStageLabel(stage: GameBootstrapStage) {
+  switch (stage) {
+    case "IDENTITY":
+      return "正在确认你的玩家身份…";
+    case "SESSION":
+      return "正在恢复这局游戏…";
+    case "CASE_FILE":
+      return "正在加载案卷与对话…";
+    case "DM_READY":
+      return "正在邀请 DM 与角色入场…";
+    case "READY":
+      return "案卷已准备就绪";
+    case "ERROR":
+      return "暂时无法进入这局游戏";
+  }
+}
+
+function buildClientSystemMessage(content: string, phase: number): MessageDTO {
+  return {
+    id: `client-system-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    channelType: "DM_HINT" as any,
+    channelKey: "public",
+    senderType: "DM" as any,
+    senderId: "dm",
+    senderName: "系统",
+    content: `⚠️ ${content}`,
+    phase,
+    createdAt: new Date().toISOString(),
+  };
 }
 
 function ReadingStartCard({ disabled, onStart }: { disabled: boolean; onStart: () => void }) {
