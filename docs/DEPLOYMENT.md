@@ -177,6 +177,8 @@ npx vercel@latest env add STEP_MODEL production
 npx vercel@latest deploy --prod --scope <team-or-user-scope>
 ```
 
+`vercel.json` 同时把 Node.js Functions 固定在 `sin1`。Supabase 数据库与 Vercel 动态函数必须尽量同区，否则每个 Prisma 查询都会承担跨洲网络往返；静态资源仍由 Vercel CDN 就近分发。
+
 注意：不要上传 `.env`。真实密钥应只保存在 Vercel 环境变量中。
 
 ## 8. 数据库切换到 Postgres

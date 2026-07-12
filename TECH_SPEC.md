@@ -420,6 +420,8 @@ scripts/e2e-smoke.mjs
 
 生产状态读取校准：`loadSession` 在完成首个会话归属查询后，并发读取剧本、会话角色和已发放线索；`/state` 同时并发预取完整线索卡。这样保持鉴权与响应结构不变，同时把 Vercel 到 Supabase 的关键状态刷新从多轮串行往返压缩为两轮依赖深度。
 
+生产区域校准：Supabase pooler 位于新加坡 `ap-southeast-1`，Vercel Node.js Functions 通过 `vercel.json` 的 `regions: ["sin1"]` 与数据库同区部署，避免默认 `iad1` 造成跨太平洋 Prisma 往返；静态内容继续由 CDN 全球分发。
+
 ### 1.0.1 当前不引入 Redis 的原则
 
 当前游戏是单人本地会话，短期记忆主要用于“当前局的可复盘状态”和“前端播放/展示队列”。因此：
